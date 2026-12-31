@@ -1,0 +1,722 @@
+namespace blood_cache
+
+// Server runtime: shared World (Db + outbox + AOF config), the raw-TCP RESP listener, and the
+// `http.App` layer for the admin API + dashboard. One binary runs both listeners in one process:
+// `fork` runs the HTTP `http.serve` on a pool thread while the main task runs the accept loop.
+
+const JSON_CT: str = "application/json"
+
+/// Everything the RESP connections and the HTTP layer share, behind one mutex.
+pub struct World {
+    pub db: Db,
+    pub outbox: std.Map<u64, Vec<Vec<u8>>>,
+    pub next_conn: u64,
+    pub active_conns: u64,
+    pub total_conns: u64,
+    pub aof_dir: str,
+    pub aof_on: bool,
+    pub aof_bytes: u64,
+    pub aof_appends: u64,
+    pub aof_rewrites: u64,
+    pub aof_last_fsync_ms: u64,
+    pub resp_port: u16,
+    pub http_port: u16,
+    pub start_ms: u64,
+    pub start_ns: u64,
+}
+
+pub fn World.now_ms(w: World) -> u64 {
+    let now_ns: u64 = std.perf.now_ns()
+    let elapsed: u64 = if now_ns > w.start_ns { (now_ns - w.start_ns) / 1_000_000u64 } else { 1u64 }
+    w.start_ms + elapsed
+}
+
+/// Wall-clock milliseconds since the unix epoch (needs `Clock`; used at startup only).
+pub fn wall_now_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000i64).to_u64()
+}
+
+pub fn aof_file(dir: str) -> str {
+    std.path.join(dir, "appendonly.aof")
+}
+
+/// A fresh in-memory world (no AOF).
+pub fn world_new(maxmemory: u64, now_ms: u64) -> World {
+    let db: Db = Db.new_with(maxmemory)
+    let dbm: Db = db
+    World {
+        db: dbm,
+        outbox: std.Map.new<u64, Vec<Vec<u8>>>(),
+        next_conn: 1u64,
+        active_conns: 0u64,
+        total_conns: 0u64,
+        aof_dir: "".clone(),
+        aof_on: false,
+        aof_bytes: 0u64,
+        aof_appends: 0u64,
+        aof_rewrites: 0u64,
+        aof_last_fsync_ms: now_ms,
+        resp_port: 0u16,
+        http_port: 0u16,
+        start_ms: now_ms,
+        start_ns: std.perf.now_ns(),
+    }
+}
+
+/// Loads `dir/appendonly.aof` (if present) into a new world. `maxmemory` caps the keyspace.
+pub fn world_load(dir: str, maxmemory: u64, now_ms: u64) -> World needs { std.sys.Fs } {
+    let w: World = world_new(maxmemory, now_ms)
+    let wm: World = w
+    if dir.len() == 0u64 { return wm }
+    std.sys.Fs.make_dir_all(dir.clone()) ?? ()
+    let path: str = aof_file(dir)
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => Vec.new<u8>()
+    }
+    wm.aof_dir = dir.clone()
+    wm.aof_on = true
+    wm.aof_bytes = bytes.len()
+    if bytes.len() > 0u64 {
+        let loaded: Db = replay(bytes.view_of(), maxmemory)
+        wm.db = loaded
+        let _ = expire_due(mut wm.db, now_ms)
+        wm.db.appendfsync = "everysec".clone()
+    }
+    wm
+}
+
+// ---------------------------------------------------------------- AOF file I/O
+
+fn aof_append(mut w: World, bytes: Vec<u8>, now_ms: u64) needs { std.sys.Fs } {
+    if bytes.len() == 0u64 || !w.aof_on { return }
+    let path: str = aof_file(w.aof_dir.clone())
+    let fd: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(path, std.sys.OpenHow.Append)?) } catch {
+        _ => .None
+    }
+    match fd {
+        .Some(f) => {
+            let ok: bool = try {
+                std.sys.Fs.write_all(f, bytes.view_of())?
+                true
+            } catch {
+                _ => false
+            }
+            if ok {
+                w.aof_bytes += bytes.len()
+                w.aof_appends += 1u64
+                let pol: str = w.db.appendfsync.clone()
+                if pol == "always" || (pol == "everysec" && now_ms >= w.aof_last_fsync_ms + 1000u64) {
+                    let _ = try { std.sys.Fs.sync(f, std.os.SyncMode.Stable)?; () } catch { _ => () }
+                    w.aof_last_fsync_ms = now_ms
+                }
+            }
+            let _ = try { std.sys.Fs.close(f)?; () } catch { _ => () }
+        }
+        .None => ()
+    }
+}
+
+/// Rewrites the AOF file from the live keyspace (compaction) and fsyncs it.
+pub fn rewrite_aof(mut w: World, now_ms: u64) needs { std.sys.Fs } {
+    let bytes: Vec<u8> = rewrite(mut w.db, now_ms)
+    if w.aof_on {
+        let path: str = aof_file(w.aof_dir.clone())
+        let _ = try { std.sys.Fs.write_atomic(path, bytes.view_of())?; () } catch { _ => () }
+        w.aof_bytes = bytes.len()
+        w.aof_rewrites += 1u64
+        w.aof_last_fsync_ms = now_ms
+    }
+}
+
+// ---------------------------------------------------------------- command execution (server side)
+
+/// Runs one command for `conn`, appends AOF records for writes (or the executed transaction),
+/// rewrites the AOF on SAVE / BGREWRITEAOF, and queues pub/sub deliveries in the per-conn outbox.
+pub fn execute_and_log(mut w: World, args: [Vec<u8>], conn: u64) -> Reply needs { std.sys.Fs } {
+    let now: u64 = w.now_ms()
+    let name: str = aupper(args, 0u64)
+    let is_save: bool = name == "SAVE" || name == "BGREWRITEAOF"
+    let in_multi: bool = w.db.in_multi(conn)
+    let r: Reply = exec_conn(mut w.db, args, now, conn)
+    let tx_cmds: Vec<Vec<Vec<u8>>> = take_last_tx(mut w.db)
+    if tx_cmds.len() > 0u64 {
+        let bytes: Vec<u8> = encode_commands(tx_cmds)
+        aof_append(mut w, bytes, now)
+    } else if is_save {
+        rewrite_aof(mut w, now)
+    } else if !in_multi && is_write_command(name) {
+        let cmds: Vec<Vec<Vec<u8>>> = aof_commands(mut w.db, args, r.clone(), now)
+        let bytes: Vec<u8> = encode_commands(cmds)
+        aof_append(mut w, bytes, now)
+    }
+    // pub/sub deliveries -> per-connection outbox
+    let dels: Vec<Delivery> = take_deliveries(mut w.db)
+    for i in 0..dels.len() {
+        let c: u64 = dels[i].conn
+        let q: Vec<Vec<u8>> = w.outbox.lookup<u64, Vec<Vec<u8>>>(c) ?? Vec.new<Vec<u8>>()
+        let q2: Vec<Vec<u8>> = q
+        q2.push(dels[i].payload.clone())
+        let _ = w.outbox.put(c, q2)
+    }
+    r
+}
+
+/// Handles an HTTP-issued command as if it came from connection 0.
+pub fn execute_local(mut w: World, args: [Vec<u8>]) -> Reply needs { std.sys.Fs } {
+    execute_and_log(mut w, args, 0u64)
+}
+
+// ---------------------------------------------------------------- JSON helpers
+
+pub fn json_str(s: str) -> str {
+    let raw: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    out.push_byte(34u8)
+    for i in 0..raw.len() {
+        let c: u8 = raw[i]
+        if c == 34u8 { out.push_bytes(b"\\\"") }
+        else if c == 92u8 { out.push_bytes(b"\\\\") }
+        else if c == 10u8 { out.push_bytes(b"\\n") }
+        else if c == 13u8 { out.push_bytes(b"\\r") }
+        else if c == 9u8 { out.push_bytes(b"\\t") }
+        else if c < 32u8 { out.push_bytes(b" ") }
+        else { out.push_byte(c) }
+    }
+    out.push_byte(34u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type(JSON_CT)
+}
+
+pub fn reply_kind(r: Reply) -> str {
+    match r {
+        Reply.Simple(_) => "simple",
+        Reply.Err(_) => "error",
+        Reply.Int(_) => "integer",
+        Reply.Bulk(_) => "bulk",
+        Reply.Nil => "nil",
+        Reply.Array(_) => "array",
+    }
+}
+
+fn push_u64(mut buf: std.text.Builder, v: u64) {
+    let b: Vec<u8> = Vec.new<u8>()
+    push_u64_dec(mut b, v)
+    buf.push_str(std.text.from_utf8_lossy(b.view_of()))
+}
+
+fn push_i64(mut buf: std.text.Builder, v: i64) {
+    let b: Vec<u8> = Vec.new<u8>()
+    push_i64_dec(mut b, v)
+    buf.push_str(std.text.from_utf8_lossy(b.view_of()))
+}
+
+// ---------------------------------------------------------------- HTTP handlers
+
+@derive(std.Json)
+struct SetKeyIn {
+    key: str,
+    value: str,
+    ttl_s: Option<u64>,
+}
+
+@derive(std.Json)
+struct CommandIn {
+    args: Vec<str>,
+}
+
+@derive(std.Json)
+struct HealthOut {
+    ok: bool,
+    service: str,
+    version: str,
+    keys: u64,
+    uptime_ms: u64,
+}
+
+fn keys_json(w: World, pattern: str, limit: u64, now: u64) -> str {
+    let infos: Vec<KeyInfo> = w.db.key_infos(pattern, limit, now)
+    let b: std.text.Builder = std.text.Builder.with_capacity(256u64 + infos.len() * 96u64)
+    b.push_str("[")
+    for i in 0..infos.len() {
+        if i > 0u64 { b.push_str(",") }
+        let k: KeyInfo = infos[i]
+        b.push_str("{\"key\":")
+        b.push_str(json_str(k.key))
+        b.push_str(",\"type\":")
+        b.push_str(json_str(k.kind))
+        b.push_str(",\"ttl_ms\":")
+        push_i64(mut b, k.ttl_ms)
+        b.push_str(",\"bytes\":")
+        push_u64(mut b, k.bytes)
+        b.push_str(",\"preview\":")
+        b.push_str(json_str(k.preview))
+        b.push_str("}")
+    }
+    b.push_str("]")
+    b.finish()
+}
+
+fn info_json(w: World, now: u64) -> str {
+    let up: u64 = if now > w.start_ms { now - w.start_ms } else { 0u64 }
+    let b: std.text.Builder = std.text.Builder.with_capacity(512u64)
+    b.push_str("{\"ok\":true,\"service\":\"bloodcache\",\"version\":\"0.2.0\"")
+    b.push_str(",\"keys\":")
+    push_u64(mut b, w.db.len())
+    b.push_str(",\"hits\":")
+    push_u64(mut b, w.db.hits)
+    b.push_str(",\"misses\":")
+    push_u64(mut b, w.db.misses)
+    b.push_str(",\"used_bytes\":")
+    push_u64(mut b, w.db.used_bytes)
+    b.push_str(",\"maxmemory_bytes\":")
+    push_u64(mut b, w.db.maxmemory_bytes)
+    b.push_str(",\"evicted_keys\":")
+    push_u64(mut b, w.db.evicted_keys)
+    b.push_str(",\"expired_keys\":")
+    push_u64(mut b, w.db.expired_keys)
+    b.push_str(",\"commands_processed\":")
+    push_u64(mut b, w.db.commands_processed)
+    b.push_str(",\"uptime_ms\":")
+    push_u64(mut b, up)
+    b.push_str(",\"connected_clients\":")
+    push_u64(mut b, w.active_conns)
+    b.push_str(",\"total_connections\":")
+    push_u64(mut b, w.total_conns)
+    b.push_str(",\"aof_enabled\":")
+    b.push_str(if w.aof_on { "true" } else { "false" })
+    b.push_str(",\"aof_bytes\":")
+    push_u64(mut b, w.aof_bytes)
+    b.push_str(",\"aof_rewrites\":")
+    push_u64(mut b, w.aof_rewrites)
+    b.push_str(",\"appendfsync\":")
+    b.push_str(json_str(w.db.appendfsync))
+    b.push_str(",\"maxmemory_policy\":\"allkeys-lru\"")
+    b.push_str(",\"resp_port\":")
+    push_u64(mut b, w.resp_port.to_u64())
+    b.push_str(",\"http_port\":")
+    push_u64(mut b, w.http_port.to_u64())
+    b.push_str(",\"commandstats\":[")
+    let stats: Vec<CmdCount> = w.db.command_stats()
+    for i in 0..stats.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("{\"name\":")
+        b.push_str(json_str(stats[i].name))
+        b.push_str(",\"calls\":")
+        push_u64(mut b, stats[i].calls)
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    b.finish()
+}
+
+fn handle_keys(world: std.sync.Shared<std.sync.Mutex<World>>, pattern: str, limit: u64) -> http.Response {
+    let body: str = std.sync.Shared.with_mutex(world, { mut w =>
+        let now: u64 = w.now_ms()
+        keys_json(w, pattern.clone(), limit, now)
+    })
+    json_response(200u16, body)
+}
+
+fn handle_info(world: std.sync.Shared<std.sync.Mutex<World>>) -> http.Response {
+    let body: str = std.sync.Shared.with_mutex(world, { mut w =>
+        let now: u64 = w.now_ms()
+        info_json(w, now)
+    })
+    json_response(200u16, body)
+}
+
+fn handle_set_key(world: std.sync.Shared<std.sync.Mutex<World>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let body: SetKeyIn = std.json.decode_bytes<SetKeyIn>(req.body_bytes()) catch {
+        _ => return http.Response.error_json(400, "invalid_json", "body must be {\"key\":\"...\",\"value\":\"...\"}")
+    }
+    if body.key.len() == 0u64 {
+        return http.Response.error_json(400, "invalid_key", "key is required")
+    }
+    let args: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(5u64)
+    args.push(std.bytes.of_str("SET"))
+    args.push(std.bytes.of_str(body.key.clone()))
+    args.push(std.bytes.of_str(body.value.clone()))
+    let ttl: u64 = body.ttl_s ?? 0u64
+    if ttl > 0u64 {
+        args.push(std.bytes.of_str("EX"))
+        let tb: Vec<u8> = Vec.new<u8>()
+        push_u64_dec(mut tb, ttl)
+        args.push(tb)
+    }
+    let r: Reply = std.sync.Shared.with_mutex(world, { mut w => execute_local(mut w, args.view_of()) })
+    match r {
+        Reply.Simple(_) => {
+            let out: str = "{\"key\":${json_str(body.key)},\"value\":${json_str(body.value)},\"ttl_s\":${ttl},\"reply\":\"OK\"}"
+            json_response(201u16, out)
+        }
+        Reply.Err(msg) => http.Response.error_json(400, "command_error", msg.clone()),
+        _ => json_response(201u16, "{\"reply\":\"OK\"}"),
+    }
+}
+
+fn handle_delete_key(world: std.sync.Shared<std.sync.Mutex<World>>, key: str) -> http.Response needs { std.sys.Fs } {
+    let args: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(2u64)
+    args.push(std.bytes.of_str("DEL"))
+    args.push(std.bytes.of_str(key.clone()))
+    let r: Reply = std.sync.Shared.with_mutex(world, { mut w => execute_local(mut w, args.view_of()) })
+    match r {
+        Reply.Int(n) => {
+            if n > 0i64 {
+                json_response(200u16, "{\"deleted\":true,\"key\":${json_str(key)}}")
+            } else {
+                http.Response.error_json(404, "not_found", "key not found")
+            }
+        }
+        _ => http.Response.error_json(500, "command_error", "delete failed"),
+    }
+}
+
+fn handle_command(world: std.sync.Shared<std.sync.Mutex<World>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let body: CommandIn = std.json.decode_bytes<CommandIn>(req.body_bytes()) catch {
+        _ => return http.Response.error_json(400, "invalid_json", "body must be {\"args\":[\"SET\",\"a\",\"1\"]}")
+    }
+    if body.args.len() == 0u64 {
+        return http.Response.error_json(400, "empty_command", "args must not be empty")
+    }
+    let args: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(body.args.len())
+    for i in 0..body.args.len() { args.push(std.bytes.of_str(body.args[i])) }
+    let t0: u64 = std.perf.now_ns()
+    let r: Reply = std.sync.Shared.with_mutex(world, { mut w => execute_local(mut w, args.view_of()) })
+    let t1: u64 = std.perf.now_ns()
+    let us: f64 = (t1 - t0).to_f64() / 1000.0f64
+    let kind: str = reply_kind(r.clone())
+    let text: str = Reply.text(r)
+    let out: str = "{\"ok\":${if kind == "error" { "false" } else { "true" }},\"type\":${json_str(kind)},\"reply\":${json_str(text)},\"us\":${us}}"
+    json_response(200u16, out)
+}
+
+fn handle_health(world: std.sync.Shared<std.sync.Mutex<World>>) -> http.Response {
+    let (keys, up): (u64, u64) = std.sync.Shared.with_mutex(world, { mut w =>
+        let now: u64 = w.now_ms()
+        let up_ms: u64 = if now > w.start_ms { now - w.start_ms } else { 0u64 }
+        (w.db.len(), up_ms)
+    })
+    json_response(200u16, "{\"ok\":true,\"service\":\"bloodcache\",\"version\":\"0.2.0\",\"keys\":${keys},\"uptime_ms\":${up}}")
+}
+
+pub fn server_routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/"),
+        http.get_route("/api/health"),
+        http.get_route("/api/info"),
+        http.get_route("/api/keys"),
+        http.post_route("/api/keys"),
+        http.delete_route("/api/keys/{key}"),
+        http.post_route("/api/command"),
+    ]
+}
+
+fn http_dispatch(world: std.sync.Shared<std.sync.Mutex<World>>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    match req.route_id() {
+        0u32 => http.Response.text(200u16, INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8"),
+        1u32 => handle_health(world),
+        2u32 => handle_info(world),
+        3u32 => {
+            let q: str = std.bytes.to_str(req.query()) ?? "".clone()
+            let pattern: str = try { std.url.query_param(q.clone(), "pattern")? } catch { _ => "*".clone() }
+            let raw_limit: u64 = try {
+                let ls: str = std.url.query_param(q.clone(), "limit")?
+                std.num.parse_u64(ls)?
+            } catch {
+                _ => 100u64
+            }
+            let limit: u64 = if raw_limit == 0u64 { 100u64 } else if raw_limit > 1000u64 { 1000u64 } else { raw_limit }
+            handle_keys(world, pattern, limit)
+        }
+        4u32 => handle_set_key(world, req),
+        5u32 => {
+            let key: str = req.param(0u64) ?? "".clone()
+            handle_delete_key(world, key)
+        }
+        6u32 => handle_command(world, req),
+        _ => http.Response.error_json(404, "not_found", "route not found"),
+    }
+}
+
+/// `http.App` layer over a shared `World`: admin JSON API + dashboard. Tests provide it with an
+/// in-memory world; `serve_both` provides it with the same world the RESP server uses.
+pub layer NodeApp(move world: std.sync.Shared<std.sync.Mutex<World>>): http.App needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<World>> = move world
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts: Vec<http.Endpoint> = server_routes()
+        for i in 0..rts.len() {
+            b.add_endpoint(rts[i], i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        http_dispatch(state, req)
+    }
+}
+
+// ---------------------------------------------------------------- raw TCP RESP listener
+
+fn send_all(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    if bytes.len() == 0u64 { return true }
+    let ok: bool = try {
+        std.sys.Net.send(fd, bytes)?
+        true
+    } catch {
+        _ => false
+    }
+    ok
+}
+
+/// One non-blocking read attempt (used while a connection is in subscribe mode).
+fn recv_try(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    let res: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut rx, 65_536u64)?) } catch {
+        _ => .None
+    }
+    res
+}
+
+fn drain_pushes(world: std.sync.Shared<std.sync.Mutex<World>>, conn: u64) -> Vec<u8> {
+    std.sync.Shared.with_mutex(world, { mut w =>
+        let out: Vec<u8> = Vec.new<u8>()
+        match w.outbox.lookup<u64, Vec<Vec<u8>>>(conn) {
+            .Some(list) => {
+                for i in 0..list.len() { out.push_bytes(list[i].view_of()) }
+                let _ = w.outbox.remove(conn)
+            }
+            .None => ()
+        }
+        out
+    })
+}
+
+fn is_subscribed_world(world: std.sync.Shared<std.sync.Mutex<World>>, conn: u64) -> bool {
+    std.sync.Shared.with_mutex(world, { mut w => is_subscribed(w.db, conn) })
+}
+
+fn finish_conn(mut w: World, conn: u64) {
+    forget_conn(mut w.db, conn)
+    let _ = w.outbox.remove(conn)
+    w.active_conns = if w.active_conns > 0u64 { w.active_conns - 1u64 } else { 0u64 }
+}
+
+/// One connection: blocking reads, pipelined command execution, reply batching, and a
+/// non-blocking poll loop while subscribed so PUBLISH messages are pushed promptly.
+fn handle_conn(move fd: std.os.Fd, move world: std.sync.Shared<std.sync.Mutex<World>>, move hand: std.sync.Shared<std.sync.Mutex<Vec<Option<std.os.Fd>>>>, conn_id: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tx: Vec<u8> = Vec.new<u8>()
+    let quit: bool = false
+    let have: bool = false
+    std.sync.Shared.with_mutex(world, { mut w =>
+        w.active_conns += 1u64
+        w.total_conns += 1u64
+    })
+    while !quit {
+        if !have {
+            let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut rx, 65_536u64)?) } catch {
+                std.sys.IoError { .. } => .None
+            }
+            match got {
+                .Some(n) => { if n == 0u64 { break } }
+                .None => break,
+            }
+        }
+        have = false
+        let more: bool = true
+        while more && !quit {
+            more = false
+            match parse(rx.view_of()) {
+                Parsed.Ok { args, used } => {
+                    if used > 0u64 {
+                        rx.consume(used)
+                        more = true
+                        if args.len() > 0u64 {
+                            let a: Vec<Vec<u8>> = args
+                            let is_quit: bool = aupper(a.view_of(), 0u64) == "QUIT"
+                            let r: Reply = std.sync.Shared.with_mutex(world, { mut w => execute_and_log(mut w, a.view_of(), conn_id) })
+                            Reply.push_into(r, mut tx)
+                            if is_quit { quit = true }
+                        }
+                    }
+                }
+                Parsed.NeedMore => ()
+                Parsed.Bad { msg } => {
+                    tx.push_bytes(b"-")
+                    tx.push_bytes(std.bytes.of_str(msg).view_of())
+                    tx.push_bytes(b"\r\n")
+                    quit = true
+                }
+            }
+        }
+        if tx.len() > 0u64 {
+            let ok: bool = send_all(fd, tx.view_of())
+            tx.clear()
+            if !ok { break }
+        }
+        if quit { break }
+        if is_subscribed_world(world, conn_id) {
+            let eof: bool = false
+            std.sys.Net.set_nonblocking(fd, true) ?? ()
+            let stop: bool = false
+            while !stop {
+                let pushes: Vec<u8> = drain_pushes(world, conn_id)
+                if pushes.len() > 0u64 {
+                    if !send_all(fd, pushes.view_of()) {
+                        stop = true
+                        eof = true
+                    }
+                }
+                if !stop {
+                    match recv_try(fd, mut rx) {
+                        .Some(n) => {
+                            if n == 0u64 { eof = true }
+                            have = true
+                            stop = true
+                        }
+                        .None => ()
+                    }
+                }
+                if stop { break }
+                if !is_subscribed_world(world, conn_id) { break }
+                std.time.sleep(std.time.millis(2i64))
+            }
+            std.sys.Net.set_nonblocking(fd, false) ?? ()
+            if eof && rx.len() == 0u64 { break }
+        }
+    }
+    std.sync.Shared.with_mutex(world, { mut w => finish_conn(mut w, conn_id) })
+    std.sys.Net.close(move fd) ?? ()
+    std.sync.Shared.release_mutex(move world)
+    std.sync.Shared.release_mutex_with(move hand) { move v => drop_fds(move v) }
+}
+
+fn drop_fds(move v: Vec<Option<std.os.Fd>>) needs { std.sys.Net } {
+    Vec.drain_with<Option<std.os.Fd>>(move v) { move o =>
+        match o {
+            .Some(f) => std.sys.Net.close_quiet(move f),
+            .None => ()
+        }
+    }
+}
+
+/// Active expiry + AOF housekeeping tick (100 ms). Runs on its own pool thread.
+fn tick_loop(move world: std.sync.Shared<std.sync.Mutex<World>>) needs { std.sys.Clock, std.sys.Fs } {
+    while true {
+        std.time.sleep(std.time.millis(100i64))
+        let due_count: u64 = std.sync.Shared.with_mutex(world, { mut w =>
+            let now: u64 = w.now_ms()
+            let due: Vec<str> = expire_due(mut w.db, now)
+            due.len()
+        })
+        let _ = due_count
+    }
+    std.sync.Shared.release_mutex(move world)
+}
+
+/// Accept loop: one `fork` per accepted connection inside the loop's scope.
+pub fn resp_serve(move world: std.sync.Shared<std.sync.Mutex<World>>, port: u16)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio }
+{
+    let l: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 128 })?)
+    } catch {
+        _ => .None
+    }
+    match l {
+        .Some(listener) => {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+            let hand: std.sync.Shared<std.sync.Mutex<Vec<Option<std.os.Fd>>>> = std.sync.Shared.new_mutex<Vec<Option<std.os.Fd>>>(Vec.new<Option<std.os.Fd>>())
+            scope {
+                while true {
+                    let cfd: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+                    match cfd {
+                        .Some(fd) => {
+                            let id: u64 = std.sync.Shared.with_mutex(hand, { mut v =>
+                                v.push(.Some(move fd))
+                                v.len() - 1u64
+                            })
+                            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                                let taken: Option<std.os.Fd> = std.sync.Shared.with_mutex(hand, { mut v =>
+                                    std.mem.replace<Option<std.os.Fd>>(mut v[id], .None)
+                                })
+                                match taken {
+                                    .Some(cfd2) => handle_conn(move cfd2, std.sync.Shared.share(world), std.sync.Shared.share(hand), id),
+                                    .None => ()
+                                }
+                            }
+                            tasks.push(t)
+                        }
+                        .None => break,
+                    }
+                    // reap finished connection tasks so the list stays bounded
+                    let k: u64 = 0u64
+                    while k < tasks.len() {
+                        if tasks[k].is_finished() {
+                            match tasks.try_remove(k) {
+                                .Some(done) => { let _u: () = std.tasks.Task.join_ok(move done) }
+                                .None => ()
+                            }
+                        } else {
+                            k += 1u64
+                        }
+                    }
+                }
+                Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move done =>
+                    let _u: () = std.tasks.Task.join_ok(move done)
+                }
+                std.sys.Net.close_quiet(move listener)
+            }
+            std.sync.Shared.release_mutex_with(move hand) { move v => drop_fds(move v) }
+        }
+        .None => std.sys.Stdio.eprintln("bloodcache: failed to listen on 127.0.0.1:${port}"),
+    }
+    std.sync.Shared.release_mutex(move world)
+}
+
+fn http_serve(move world: std.sync.Shared<std.sync.Mutex<World>>, port: u16) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    provide { NodeApp(move world) } {
+        try {
+            http.serve(port)?
+        } catch {
+            _ => std.sys.Stdio.eprintln("bloodcache: http serve failed on port ${port}")
+        }
+    }
+}
+
+/// Runs the RESP server on `port` and the HTTP admin API/UI on `http_port` in one process:
+/// the HTTP server and the expiry tick run as forked tasks; the RESP accept loop owns the main task.
+pub fn serve_both(port: u16, http_port: u16, dir: str, maxmemory: u64) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let now: u64 = wall_now_ms()
+    let w: World = if dir.len() > 0u64 {
+        world_load(dir.clone(), maxmemory, now)
+    } else {
+        world_new(maxmemory, now)
+    }
+    w.resp_port = port
+    w.http_port = http_port
+    let aof_on: bool = w.aof_on
+    std.sys.Stdio.eprintln("bloodcache: resp://127.0.0.1:${port} http://127.0.0.1:${http_port} maxmemory=${maxmemory} aof=${aof_on} dir=${dir}")
+    let state: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(w)
+    let code: u8 = scope {
+        let bg: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+        let ht: std.tasks.Task<(), std.tasks.NoError> = fork { http_serve(std.sync.Shared.share(state), http_port) }
+        bg.push(ht)
+        let tt: std.tasks.Task<(), std.tasks.NoError> = fork { tick_loop(std.sync.Shared.share(state)) }
+        bg.push(tt)
+        resp_serve(std.sync.Shared.share(state), port)
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move bg) { move done =>
+            let _u: () = std.tasks.Task.join_ok(move done)
+        }
+        0u8
+    }
+    std.sync.Shared.release_mutex(move state)
+    code
+}

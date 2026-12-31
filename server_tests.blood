@@ -1,0 +1,160 @@
+namespace blood_cache
+
+const JSON_HDR: str = "content-type: application/json\r\n"
+
+fn mk_world() -> std.sync.Shared<std.sync.Mutex<World>> {
+    std.sync.Shared.new_mutex<World>(world_new(DEFAULT_MAXMEMORY, 1_700_000_000_000u64))
+}
+
+fn post_json(target: str, body: str) -> http.Response needs { http.App } {
+    http.call(.Post, target, JSON_HDR, body)
+}
+
+fn body_text(res: http.Response) -> str {
+    std.text.from_utf8_lossy(res.body.as_bytes())
+}
+
+test "serves the dark dashboard at /" {
+    let w: std.sync.Shared<std.sync.Mutex<World>> = mk_world()
+    provide { std.sys.SystemFs, NodeApp(w) } {
+        let res: http.Response = http.call(.Get, "/")
+        assert res.status == 200u16
+        assert res.content_type.starts_with("text/html")
+        let html: str = body_text(res)
+        assert html.contains("BloodCache")
+        assert html.contains("/api/info")
+        assert html.contains("/api/keys")
+        assert html.contains("/api/command")
+        assert html.contains("Command console")
+        assert !html.contains("cdn.")
+    }
+}
+
+test "health and info report live counters" {
+    let w: std.sync.Shared<std.sync.Mutex<World>> = mk_world()
+    provide { std.sys.SystemFs, NodeApp(w) } {
+        let h: http.Response = http.call(.Get, "/api/health")
+        assert h.status == 200u16
+        let ht: str = body_text(h)
+        assert ht.contains("\"ok\":true")
+        assert ht.contains("\"service\":\"bloodcache\"")
+        assert ht.contains("\"keys\":0")
+        let i: http.Response = http.call(.Get, "/api/info")
+        assert i.status == 200u16
+        let it: str = body_text(i)
+        assert it.contains("\"maxmemory_bytes\":67108864")
+        assert it.contains("\"maxmemory_policy\":\"allkeys-lru\"")
+        assert it.contains("\"commandstats\":[")
+        assert it.contains("\"aof_enabled\":false")
+        assert it.contains("\"resp_port\":0")
+    }
+}
+
+test "command console sets, reads and reports errors" {
+    let w: std.sync.Shared<std.sync.Mutex<World>> = mk_world()
+    provide { std.sys.SystemFs, NodeApp(w) } {
+        let set: http.Response = post_json("/api/command", r#"{"args":["SET","a","1"]}"#)
+        assert set.status == 200u16
+        let st: str = body_text(set)
+        assert st.contains("\"ok\":true")
+        assert st.contains("\"type\":\"simple\"")
+        assert st.contains("\"reply\":\"OK\"")
+        let incr: str = body_text(post_json("/api/command", r#"{"args":["INCR","a"]}"#))
+        assert incr.contains("\"type\":\"integer\"")
+        assert incr.contains("\"reply\":\"2\"")
+        let get: str = body_text(post_json("/api/command", r#"{"args":["GET","a"]}"#))
+        assert get.contains("\"type\":\"bulk\"")
+        let missing: str = body_text(post_json("/api/command", r#"{"args":["GET","nope"]}"#))
+        assert missing.contains("\"type\":\"nil\"")
+        let bad: str = body_text(post_json("/api/command", r#"{"args":["NOPE","x"]}"#))
+        assert bad.contains("\"ok\":false")
+        assert bad.contains("\"type\":\"error\"")
+        assert bad.contains("unknown command")
+        let lst: str = body_text(post_json("/api/command", r#"{"args":["LPUSH","l","a","b"]}"#))
+        assert lst.contains("\"type\":\"integer\"")
+        let range: str = body_text(post_json("/api/command", r#"{"args":["LRANGE","l","0","-1"]}"#))
+        assert range.contains("\"type\":\"array\"")
+        assert range.contains("b\\na")
+        // stats updated
+        let info: str = body_text(http.call(.Get, "/api/info"))
+        assert info.contains("\"keys\":2")
+        assert info.contains("{\"name\":\"INCR\",\"calls\":1}")
+        assert info.contains("{\"name\":\"SET\",\"calls\":1}")
+    }
+}
+
+test "command console input validation" {
+    let w: std.sync.Shared<std.sync.Mutex<World>> = mk_world()
+    provide { std.sys.SystemFs, NodeApp(w) } {
+        let bad: http.Response = post_json("/api/command", "{broken")
+        assert bad.status == 400u16
+        assert body_text(bad).contains("invalid_json")
+        let empty: http.Response = post_json("/api/command", r#"{"args":[]}"#)
+        assert empty.status == 400u16
+        assert body_text(empty).contains("empty_command")
+        let noargs: http.Response = post_json("/api/command", "{}")
+        assert noargs.status == 400u16
+        let arity: str = body_text(post_json("/api/command", r#"{"args":["GET"]}"#))
+        assert arity.contains("wrong number of arguments")
+    }
+}
+
+test "key editor: set with ttl, list, delete" {
+    let w: std.sync.Shared<std.sync.Mutex<World>> = mk_world()
+    provide { std.sys.SystemFs, NodeApp(w) } {
+        let created: http.Response = post_json("/api/keys", r#"{"key":"user:1","value":"ada","ttl_s":60}"#)
+        assert created.status == 201u16
+        assert body_text(created).contains("\"reply\":\"OK\"")
+        let created2: http.Response = post_json("/api/keys", r#"{"key":"user:2","value":"grace"}"#)
+        assert created2.status == 201u16
+        let created3: http.Response = post_json("/api/keys", r#"{"key":"other","value":"x"}"#)
+        assert created3.status == 201u16
+        // list all
+        let all: http.Response = http.call(.Get, "/api/keys")
+        assert all.status == 200u16
+        let at: str = body_text(all)
+        assert at.contains("\"key\":\"user:1\"")
+        assert at.contains("\"type\":\"string\"")
+        assert at.contains("\"preview\":\"ada\"")
+        assert at.contains("\"key\":\"other\"")
+        // ttl is reported in ms and positive
+        let one: str = body_text(http.call(.Get, "/api/keys?pattern=user:1"))
+        assert one.contains("\"ttl_ms\":")
+        assert !one.contains("user:2")
+        // glob pattern
+        let users: str = body_text(http.call(.Get, "/api/keys?pattern=user:*"))
+        assert users.contains("user:1")
+        assert users.contains("user:2")
+        assert !users.contains("other")
+        // limit
+        let limited: str = body_text(http.call(.Get, "/api/keys?pattern=*&limit=1"))
+        assert limited.contains("\"key\":\"other\"")
+        assert !limited.contains("user:1")
+        assert !limited.contains("user:2")
+        // delete
+        let deleted: http.Response = http.call(.Delete, "/api/keys/user:2")
+        assert deleted.status == 200u16
+        assert body_text(deleted).contains("\"deleted\":true")
+        let gone: http.Response = http.call(.Delete, "/api/keys/user:2")
+        assert gone.status == 404u16
+        let after: str = body_text(http.call(.Get, "/api/keys?pattern=user:*"))
+        assert !after.contains("user:2")
+        // validation
+        let bad: http.Response = post_json("/api/keys", r#"{"key":"","value":"v"}"#)
+        assert bad.status == 400u16
+        assert body_text(bad).contains("invalid_key")
+        let broken: http.Response = post_json("/api/keys", "{")
+        assert broken.status == 400u16
+        assert body_text(broken).contains("invalid_json")
+    }
+}
+
+test "unknown route and wrong method are JSON errors" {
+    let w: std.sync.Shared<std.sync.Mutex<World>> = mk_world()
+    provide { std.sys.SystemFs, NodeApp(w) } {
+        let res: http.Response = http.call(.Get, "/api/nope")
+        assert res.status == 404u16
+        let post: http.Response = http.call(.Get, "/api/command")
+        assert post.status == 405u16
+    }
+}

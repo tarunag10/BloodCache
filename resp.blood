@@ -454,3 +454,126 @@ test "reply text rendering" {
     let arr: Reply = Reply.Array([Reply.Bulk(std.bytes.of_str("a")), Reply.Int(1)])
     assert arr.text() == "a\n1"
 }
+
+/// One complete reply parsed from a server stream (client side).
+pub enum ReplyParsed {
+    Done { reply: Reply, used: u64 },
+    NeedMore,
+    Bad { msg: str },
+}
+
+/// Parses one reply from the front of `buf` (used by the CLI, REPL and `bench --live`).
+pub fn parse_reply(buf: [u8]) -> ReplyParsed {
+    parse_reply_at(buf, 0u64)
+}
+
+priv fn parse_reply_at(buf: [u8], at: u64) -> ReplyParsed {
+    if at >= buf.len() { return ReplyParsed.NeedMore }
+    let t: u8 = buf[at]
+    if t == 43u8 || t == 45u8 {
+        let nl: u64 = std.bytes.find(buf, at + 1u64, buf.len(), b"\r\n")
+        if nl >= buf.len() { return ReplyParsed.NeedMore }
+        let s: str = std.text.from_utf8_lossy(buf[at + 1u64..nl])
+        if t == 43u8 {
+            return ReplyParsed.Done { reply: Reply.Simple(s), used: nl + 2u64 - at }
+        }
+        ReplyParsed.Done { reply: Reply.Err(s), used: nl + 2u64 - at }
+    } else if t == 58u8 {
+        let nl: u64 = std.bytes.find(buf, at + 1u64, buf.len(), b"\r\n")
+        if nl >= buf.len() { return ReplyParsed.NeedMore }
+        let v: i64 = match parse_int_slice(buf, at + 1u64, nl) {
+            .Some(x) => x,
+            .None => return ReplyParsed.Bad { msg: "ERR invalid integer reply" },
+        }
+        ReplyParsed.Done { reply: Reply.Int(v), used: nl + 2u64 - at }
+    } else if t == 36u8 {
+        let nl: u64 = std.bytes.find(buf, at + 1u64, buf.len(), b"\r\n")
+        if nl >= buf.len() { return ReplyParsed.NeedMore }
+        let n: i64 = match parse_int_slice(buf, at + 1u64, nl) {
+            .Some(x) => x,
+            .None => return ReplyParsed.Bad { msg: "ERR invalid bulk length" },
+        }
+        if n < 0i64 {
+            return ReplyParsed.Done { reply: Reply.Nil, used: nl + 2u64 - at }
+        }
+        let len: u64 = n.to_u64()
+        let start: u64 = nl + 2u64
+        if start + len + 2u64 > buf.len() { return ReplyParsed.NeedMore }
+        ReplyParsed.Done { reply: Reply.Bulk(copy_range(buf, start, start + len)), used: start + len + 2u64 - at }
+    } else if t == 42u8 {
+        let nl: u64 = std.bytes.find(buf, at + 1u64, buf.len(), b"\r\n")
+        if nl >= buf.len() { return ReplyParsed.NeedMore }
+        let cnt: i64 = match parse_int_slice(buf, at + 1u64, nl) {
+            .Some(x) => x,
+            .None => return ReplyParsed.Bad { msg: "ERR invalid array length" },
+        }
+        if cnt <= 0i64 {
+            return ReplyParsed.Done { reply: Reply.Array(Vec.new<Reply>()), used: nl + 2u64 - at }
+        }
+        let items: Vec<Reply> = Vec.with_capacity<Reply>(cnt.to_u64())
+        let pos: u64 = nl + 2u64
+        let i: u64 = 0u64
+        while i < cnt.to_u64() {
+            match parse_reply_at(buf, pos) {
+                ReplyParsed.Done { reply, used } => {
+                    items.push(reply)
+                    pos += used
+                }
+                ReplyParsed.NeedMore => return ReplyParsed.NeedMore,
+                ReplyParsed.Bad { msg } => return ReplyParsed.Bad { msg: msg },
+            }
+            i += 1u64
+        }
+        ReplyParsed.Done { reply: Reply.Array(items), used: pos - at }
+    } else {
+        ReplyParsed.Bad { msg: "ERR unexpected reply type" }
+    }
+}
+
+test "parse_reply round trips every reply shape" {
+    let shapes: Vec<Reply> = [
+        Reply.Simple("OK"),
+        Reply.Err("ERR bad"),
+        Reply.Int(-7),
+        Reply.Nil,
+        Reply.Bulk(std.bytes.of_str("hello")),
+        Reply.Bulk(Vec.new<u8>()),
+        Reply.Array(Vec.new<Reply>()),
+        Reply.Array([Reply.Bulk(std.bytes.of_str("a")), Reply.Array([Reply.Int(1), Reply.Nil])]),
+    ]
+    for i in 0..shapes.len() {
+        let wire: Vec<u8> = shapes[i].clone().to_bytes()
+        let parsed: Reply = match parse_reply(wire.view_of()) {
+            ReplyParsed.Done { reply, used } => {
+                assert used == wire.len()
+                reply
+            }
+            _ => Reply.Nil,
+        }
+        assert Reply.to_bytes(parsed) == wire
+    }
+    // partial replies need more bytes
+    let partial: Vec<u8> = std.bytes.of_str("*2\r\n$3\r\nfoo\r\n$5\r\nab")
+    match parse_reply(partial.view_of()) {
+        ReplyParsed.NeedMore => ()
+        _ => assert false
+    }
+    let garbage: Vec<u8> = std.bytes.of_str("?x\r\n")
+    match parse_reply(garbage.view_of()) {
+        ReplyParsed.Bad { msg } => assert msg.contains("unexpected"),
+        _ => assert false
+    }
+    // binary bulk survives the round trip
+    let bin: Vec<u8> = [0u8, 255u8, 13u8, 10u8]
+    let wire2: Vec<u8> = Reply.Bulk(bin.clone()).to_bytes()
+    match parse_reply(wire2.view_of()) {
+        ReplyParsed.Done { reply, used } => {
+            assert used == wire2.len()
+            match reply {
+                Reply.Bulk(v) => assert v == bin,
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}

@@ -1,0 +1,355 @@
+namespace blood_cache
+
+const DEFAULT_PORT: str = "8117"
+const DEFAULT_HTTP_PORT: str = "8118"
+const DEFAULT_DATA: str = "data"
+
+priv fn usage() -> str {
+    "bloodcache - Redis-class in-memory store (pure engine + RESP server + HTTP admin + CLI)\n\nusage: bloodcache <command> [args]\n\ncommands:\n  serve [--port 8117] [--http-port 8118] [--data DIR] [--maxmemory-mb 64]\n        RESP server on --port, HTTP admin API + dashboard on --http-port.\n        --data DIR enables the AOF (DIR/appendonly.aof, replayed at startup);\n        omit --data for a pure in-memory server. --http-port 0 disables the dashboard.\n  cli [--port 8117] [command args...]\n        Minimal RESP client: runs one command and prints the reply, or a REPL when\n        no command is given (one command per line, `quit` to exit).\n  exec [--data DIR] <command args...>\n        Runs one command in-process against the pure engine (AOF replayed read-only).\n  bench [n] [--live --port 8117] [--pipeline 64]\n        In-process command loop over the pure engine (default n=200000 ops, JSON).\n        With --live: persistent TCP connection, pipelined SET/GET/INCR mix (JSON).\n  info\n        Local engine capability summary (command count).\n  help | --help\n"
+}
+
+priv fn flag_value(args: Vec<str>, flag: str, fallback: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args { if std.text.cmp(a, flag) == .Equal { return true } }
+    false
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    s.trim().len()
+    std.num.parse_u64(s.trim()) catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback
+    }
+}
+
+priv fn out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)?; () } catch { _ => () }
+}
+
+// ---------------------------------------------------------------- serve
+
+priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let port: u16 = parse_u64_or(flag_value(args.clone(), "--port", DEFAULT_PORT), 8117u64).to_u16()
+    let http_port: u16 = parse_u64_or(flag_value(args.clone(), "--http-port", DEFAULT_HTTP_PORT), 8118u64).to_u16()
+    let data: str = flag_value(args.clone(), "--data", "")
+    let mb: u64 = parse_u64_or(flag_value(args.clone(), "--maxmemory-mb", "64"), 64u64)
+    let maxmemory: u64 = if mb == 0u64 { DEFAULT_MAXMEMORY } else { mb * 1024u64 * 1024u64 }
+    if has_flag(args.clone(), "--data") && data.len() == 0u64 {
+        std.sys.Stdio.eprintln("bloodcache: --data needs a directory")
+        return 2u8
+    }
+    std.sys.Fs.make_dir_all(data.clone()) ?? ()
+    serve_both(port, http_port, data, maxmemory)
+}
+
+// ---------------------------------------------------------------- cli / repl
+
+priv fn repl(fd: std.os.Fd) -> u8 needs { std.sys.Host } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    while true {
+        let got: Option<u64> = try { .Some(std.sys.Stdio.read_in(mut rx)?) } catch { _ => .None }
+        match got {
+            .Some(n) => { if n == 0u64 { break } }
+            .None => break,
+        }
+        while true {
+            let v: [u8] = rx.view_of()
+            let nl: u64 = std.bytes.find_byte(v, 0u64, v.len(), 10u8)
+            if nl >= v.len() { break }
+            let line: str = std.text.from_utf8_lossy(v[0u64..nl])
+            rx.consume(nl + 1u64)
+            let trimmed: str = line.trim()
+            if trimmed.len() == 0u64 { continue }
+            if trimmed == "quit" || trimmed == "exit" { return 0u8 }
+            let cmd_args: Vec<Vec<u8>> = args_from_line(trimmed)
+            match client_command(fd, cmd_args.view_of()) {
+                .Some(r) => out("${Reply.text(r)}\n"),
+                .None => {
+                    std.sys.Stdio.eprintln("bloodcache: connection closed")
+                    return 1u8
+                }
+            }
+        }
+    }
+    0u8
+}
+
+priv fn cmd_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let port: u16 = parse_u64_or(flag_value(args.clone(), "--port", DEFAULT_PORT), 8117u64).to_u16()
+    let fd_opt: Option<std.os.Fd> = client_connect(port)
+    let fd: std.os.Fd = match fd_opt {
+        .Some(f) => f,
+        .None => {
+            std.sys.Stdio.eprintln("bloodcache: cannot connect to 127.0.0.1:${port} (is `serve` running?)")
+            return 1u8
+        }
+    }
+    // collect positional command words (skip "cli" and --port N)
+    let words: Vec<str> = Vec.new<str>()
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--port" {
+            i += 2u64
+            continue
+        }
+        if args[i] == "--help" || args[i] == "-h" {
+            out(usage())
+            client_close(fd)
+            return 0u8
+        }
+        words.push(args[i].clone())
+        i += 1u64
+    }
+    if words.len() == 0u64 {
+        let code: u8 = repl(fd)
+        client_close(fd)
+        return code
+    }
+    let cmd_args: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(words.len())
+    for w in words { cmd_args.push(std.bytes.of_str(w.clone())) }
+    let code: u8 = match client_command(fd, cmd_args.view_of()) {
+        .Some(r) => {
+            let is_err: bool = match r.clone() { Reply.Err(_) => true, _ => false }
+            out("${Reply.text(r)}\n")
+            if is_err { 1u8 } else { 0u8 }
+        }
+        .None => {
+            std.sys.Stdio.eprintln("bloodcache: no reply")
+            1u8
+        }
+    }
+    client_close(fd)
+    code
+}
+
+// ---------------------------------------------------------------- exec (in-process)
+
+priv fn cmd_exec_cli(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let data: str = flag_value(args.clone(), "--data", "")
+    let words: Vec<str> = Vec.new<str>()
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--data" {
+            i += 2u64
+            continue
+        }
+        words.push(args[i].clone())
+        i += 1u64
+    }
+    if words.len() == 0u64 {
+        std.sys.Stdio.eprintln(usage())
+        return 2u8
+    }
+    let now: u64 = wall_now_ms()
+    let w: World = if data.len() > 0u64 { world_load(data.clone(), DEFAULT_MAXMEMORY, now) } else { world_new(DEFAULT_MAXMEMORY, now) }
+    let wm: World = w
+    let cmd_args: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(words.len())
+    for word in words { cmd_args.push(std.bytes.of_str(word.clone())) }
+    let st: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(wm)
+    let r: Reply = std.sync.Shared.with_mutex(st, { mut ww => execute_local(mut ww, cmd_args.view_of()) })
+    std.sync.Shared.release_mutex(move st)
+    let is_err: bool = match r.clone() { Reply.Err(_) => true, _ => false }
+    out("${Reply.text(r)}\n")
+    if is_err { 1u8 } else { 0u8 }
+}
+
+// ---------------------------------------------------------------- bench
+
+fn pct_of(sorted: [u64], p: u64) -> u64 {
+    if sorted.len() == 0u64 { return 0u64 }
+    let idx: u64 = (p * sorted.len() + 99u64) / 100u64 - 1u64
+    let at: u64 = if idx >= sorted.len() { sorted.len() - 1u64 } else { idx }
+    sorted[at]
+}
+
+/// In-process benchmark over the pure engine: `n` total operations split evenly across
+/// SET, GET, INCR, RPUSH (1000 keys) and ZADD (1000 keys). Prints one JSON line.
+priv fn bench_inproc(n: u64) -> u8 needs { std.sys.Host } {
+    let phase: u64 = n / 5u64
+    if phase == 0u64 {
+        std.sys.Stdio.eprintln("bloodcache: bench n must be at least 5")
+        return 2u8
+    }
+    let now: u64 = 1_700_000_000_000u64
+    let db: Db = Db.new_with(DEFAULT_MAXMEMORY)
+    let dbm: Db = db
+
+    let t0: u64 = std.perf.now_ns()
+    for i in 0..phase {
+        let r: Reply = exec(mut dbm, args_of(["SET", "k:${i}", "v:${i}"]).view_of(), now)
+        let _ = r
+    }
+    let t1: u64 = std.perf.now_ns()
+    let hits: u64 = 0u64
+    for i in 0..phase {
+        let r: Reply = exec(mut dbm, args_of(["GET", "k:${i}"]).view_of(), now)
+        if r is Reply.Bulk(_) { hits += 1u64 }
+    }
+    let t2: u64 = std.perf.now_ns()
+    for i in 0..phase {
+        let r: Reply = exec(mut dbm, args_of(["INCR", "counter"]).view_of(), now)
+        let _ = r
+        let _ = i
+    }
+    let t3: u64 = std.perf.now_ns()
+    for i in 0..phase {
+        let r: Reply = exec(mut dbm, args_of(["RPUSH", "l:${i % 1000u64}", "x:${i}"]).view_of(), now)
+        let _ = r
+    }
+    let t4: u64 = std.perf.now_ns()
+    for i in 0..phase {
+        let r: Reply = exec(mut dbm, args_of(["ZADD", "z:${i % 1000u64}", "${i % 7u64}", "m:${i}"]).view_of(), now)
+        let _ = r
+    }
+    let t5: u64 = std.perf.now_ns()
+    let total: u64 = t5 - t0
+    let ops: u64 = phase * 5u64
+    let ops_s: f64 = if total > 0u64 { ops.to_f64() * 1_000_000_000.0f64 / total.to_f64() } else { 0.0f64 }
+    let b: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    b.push_str("{\"mode\":\"inprocess\",\"n\":${n},\"ops\":${ops},\"hits\":${hits}")
+    b.push_str(",\"total_ns\":${total},\"ops_per_s\":${ops_s}")
+    b.push_str(",\"set_ns\":${t1 - t0},\"get_ns\":${t2 - t1},\"incr_ns\":${t3 - t2},\"rpush_ns\":${t4 - t3},\"zadd_ns\":${t5 - t4}")
+    b.push_str(",\"keys\":${Db.len(dbm)}}")
+    out("${b.finish()}\n")
+    0u8
+}
+
+/// Live benchmark: one persistent TCP connection, `pipeline` commands per batch, SET/GET/INCR mix.
+priv fn bench_live(port: u16, n: u64, pipeline: u64) -> u8 needs { std.sys.Host } {
+    let pipe: u64 = if pipeline == 0u64 { 64u64 } else { pipeline }
+    let batches: u64 = n / pipe
+    if batches == 0u64 {
+        std.sys.Stdio.eprintln("bloodcache: bench n must be at least --pipeline")
+        return 2u8
+    }
+    let fd: std.os.Fd = match client_connect(port) {
+        .Some(f) => f,
+        .None => {
+            std.sys.Stdio.eprintln("bloodcache: cannot connect to 127.0.0.1:${port}")
+            return 1u8
+        }
+    }
+    let warm: Option<Reply> = client_command(fd, args_of(["PING"]).view_of())
+    let _ = warm
+    let times: Vec<u64> = Vec.with_capacity<u64>(batches)
+    let b: u64 = 0u64
+    let failed: bool = false
+    while b < batches && !failed {
+        let wire: Vec<u8> = Vec.with_capacity<u8>(pipe * 40u64)
+        let k: u64 = 0u64
+        while k < pipe {
+            let op: u64 = (b * pipe + k) % 3u64
+            let cmd: Vec<Vec<u8>> = if op == 0u64 {
+                args_of(["SET", "b:${k}", "v:${b}"])
+            } else if op == 1u64 {
+                args_of(["GET", "b:${k}"])
+            } else {
+                args_of(["INCR", "b:counter"])
+            }
+            let enc: Vec<u8> = encode_command(cmd.view_of())
+            wire.push_bytes(enc.view_of())
+            k += 1u64
+        }
+        match client_pipeline(fd, wire.view_of(), pipe) {
+            .Some(ns) => times.push(ns),
+            .None => failed = true,
+        }
+        b += 1u64
+    }
+    client_close(fd)
+    if failed && times.len() == 0u64 {
+        std.sys.Stdio.eprintln("bloodcache: live bench failed (connection error)")
+        return 1u8
+    }
+    let total: u64 = 0u64
+    for t in times { total += t }
+    let done_batches: u64 = times.len()
+    let ops: u64 = done_batches * pipe
+    let ops_s: f64 = if total > 0u64 { ops.to_f64() * 1_000_000_000.0f64 / total.to_f64() } else { 0.0f64 }
+    let sorted: Vec<u64> = times
+    sorted.sort_unstable()
+    let p50: u64 = pct_of(sorted.view_of(), 50u64)
+    let p99: u64 = pct_of(sorted.view_of(), 99u64)
+    let b2: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    b2.push_str("{\"mode\":\"live\",\"port\":${port},\"pipeline\":${pipe},\"batches\":${done_batches},\"ops\":${ops}")
+    b2.push_str(",\"total_ns\":${total},\"ops_per_s\":${ops_s}")
+    b2.push_str(",\"batch_p50_ns\":${p50},\"batch_p99_ns\":${p99}")
+    b2.push_str(",\"op_p50_ns\":${p50 / pipe},\"op_p99_ns\":${p99 / pipe}}")
+    out("${b2.finish()}\n")
+    0u8
+}
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let mut_n: u64 = 200_000u64
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--live" { i += 1u64; continue }
+        if a == "--port" || a == "--pipeline" { i += 2u64; continue }
+        let v: u64 = parse_u64_or(a.clone(), 0u64)
+        if v > 0u64 { mut_n = v }
+        i += 1u64
+    }
+    if has_flag(args.clone(), "--live") {
+        let port: u16 = parse_u64_or(flag_value(args.clone(), "--port", DEFAULT_PORT), 8117u64).to_u16()
+        let pipe: u64 = parse_u64_or(flag_value(args.clone(), "--pipeline", "64"), 64u64)
+        return bench_live(port, mut_n, pipe)
+    }
+    bench_inproc(mut_n)
+}
+
+priv fn cmd_info(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let _ = args
+    let db: Db = Db.new()
+    let dbs: Db = db
+    let b: std.text.Builder = std.text.Builder.with_capacity(512u64)
+    b.push_str("bloodcache 0.2.0\n")
+    b.push_str("commands: ")
+    let names: Vec<str> = ["PING", "ECHO", "QUIT", "SET", "GET", "DEL", "EXISTS", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST", "TTL", "PTTL", "TYPE", "KEYS", "SCAN", "RENAME", "DBSIZE", "FLUSHDB", "INCR", "DECR", "INCRBY", "DECRBY", "APPEND", "STRLEN", "LPUSH", "RPUSH", "LPOP", "RPOP", "LRANGE", "LLEN", "LINDEX", "HSET", "HGET", "HDEL", "HGETALL", "HKEYS", "HVALS", "HLEN", "HEXISTS", "SADD", "SREM", "SMEMBERS", "SISMEMBER", "SCARD", "SPOP", "ZADD", "ZSCORE", "ZRANGE", "ZREM", "ZCARD", "MULTI", "EXEC", "DISCARD", "INFO", "CONFIG", "SAVE", "BGREWRITEAOF", "SUBSCRIBE", "UNSUBSCRIBE", "PUBLISH"]
+    let count: u64 = 0u64
+    for nm in names {
+        let _ = nm
+        count += 1u64
+    }
+    b.push_str("${count}\n")
+    b.push_str("maxmemory_bytes: ${dbs.maxmemory_bytes}\n")
+    b.push_str("eviction: allkeys-lru   aof: appendonly.aof (fsync: always|everysec|no)\n")
+    b.push_str("resp: RESP2 (multibulk + inline)   pipeline: yes   ports: resp=8117 http=8118\n")
+    out(b.finish())
+    std.sys.Stdio.eprintln("bloodcache: ${count} commands, maxmemory=${dbs.maxmemory_bytes} bytes, allkeys-lru")
+    0u8
+}
+
+priv fn run_main() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0u64 {
+        out(usage())
+        return 0u8
+    }
+    let cmd: str = args[0]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        out(usage())
+        return 0u8
+    }
+    if cmd == "serve" { return cmd_serve(args.clone()) }
+    if cmd == "cli" { return cmd_cli(args.clone()) }
+    if cmd == "exec" { return cmd_exec_cli(args.clone()) }
+    if cmd == "bench" { return cmd_bench(args.clone()) }
+    if cmd == "info" { return cmd_info(args.clone()) }
+    std.sys.Stdio.eprintln(usage())
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run_main()
+    }
+}

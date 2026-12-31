@@ -504,3 +504,107 @@ pub fn snapshot_text(db: Db, now_ms: u64) -> str {
     }
     b.finish()
 }
+
+// ---------------------------------------------------------------- admin listing
+
+/// One row for the HTTP admin API / dashboard keyspace table.
+pub struct KeyInfo {
+    pub key: str,
+    pub kind: str,
+    pub ttl_ms: i64,
+    pub bytes: u64,
+    pub preview: str,
+    pub expire_at_ms: u64,
+}
+
+fn preview_into(v: Value, mut b: std.text.Builder) {
+    match v {
+        Value.Str(bytes) => {
+            let n: u64 = if bytes.len() > 64u64 { 64u64 } else { bytes.len() }
+            b.push_str(std.text.from_utf8_lossy(bytes.view_of()[0u64..n]))
+        }
+        Value.List(xs) => {
+            let n: u64 = if xs.len() > 4u64 { 4u64 } else { xs.len() }
+            for i in 0..n {
+                if i > 0u64 { b.push_str(", ") }
+                b.push_str(std.text.from_utf8_lossy(xs[i].view_of()))
+            }
+            if xs.len() > n { b.push_str(", ...") }
+        }
+        Value.Hash(fs) => {
+            let n: u64 = if fs.len() > 4u64 { 4u64 } else { fs.len() }
+            for i in 0..n {
+                if i > 0u64 { b.push_str(", ") }
+                b.push_str(std.text.from_utf8_lossy(fs[i].f.view_of()))
+                b.push_str("=")
+                b.push_str(std.text.from_utf8_lossy(fs[i].v.view_of()))
+            }
+            if fs.len() > n { b.push_str(", ...") }
+        }
+        Value.Set(xs) => {
+            let n: u64 = if xs.len() > 4u64 { 4u64 } else { xs.len() }
+            for i in 0..n {
+                if i > 0u64 { b.push_str(", ") }
+                b.push_str(std.text.from_utf8_lossy(xs[i].view_of()))
+            }
+            if xs.len() > n { b.push_str(", ...") }
+        }
+        Value.ZSet(xs) => {
+            let n: u64 = if xs.len() > 4u64 { 4u64 } else { xs.len() }
+            for i in 0..n {
+                if i > 0u64 { b.push_str(", ") }
+                b.push_str(std.text.from_utf8_lossy(xs[i].member.view_of()))
+                b.push_str("(")
+                b.push_str(fmt_f64(xs[i].score))
+                b.push_str(")")
+            }
+            if xs.len() > n { b.push_str(", ...") }
+        }
+    }
+}
+
+/// Up to `limit` live keys matching `pattern` (sorted), with type, TTL, size estimate and a value
+/// preview. Backs `GET /api/keys` and the dashboard table.
+pub fn Db.key_infos(db: Db, pattern: str, limit: u64, now_ms: u64) -> Vec<KeyInfo> {
+    let out: Vec<KeyInfo> = Vec.new<KeyInfo>()
+    let keys: Vec<str> = keys_matching(db, pattern, now_ms)
+    let n: u64 = if keys.len() > limit { limit } else { keys.len() }
+    let pat: [u8] = pattern
+    let _ = pat
+    for i in 0..n {
+        match db.map.lookup_str<Entry>(keys[i]) {
+            .Some(e) => {
+                let ttl: i64 = if e.expire_at_ms == 0u64 { -1i64 } else if e.expire_at_ms > now_ms { (e.expire_at_ms - now_ms).to_i64() } else { 0i64 }
+                let pv: std.text.Builder = std.text.Builder.with_capacity(48u64)
+                preview_into(e.value.clone(), mut pv)
+                out.push(KeyInfo {
+                    key: keys[i].clone(),
+                    kind: Value.type_name(e.value),
+                    ttl_ms: ttl,
+                    bytes: entry_bytes(keys[i], e),
+                    preview: pv.finish(),
+                    expire_at_ms: e.expire_at_ms,
+                })
+            }
+            .None => ()
+        }
+    }
+    out
+}
+
+/// Command call counters, sorted by name.
+pub fn Db.command_stats(db: Db) -> Vec<CmdCount> {
+    let out: Vec<CmdCount> = Vec.new<CmdCount>()
+    let ks: [str] = db.cmd_counts.keys_view()
+    let vs: [u64] = db.cmd_counts.values_view()
+    for i in 0..ks.len() {
+        out.push(CmdCount { name: ks[i].clone(), calls: vs[i] })
+    }
+    out.sort_by_key({ c => c.name.clone() })
+    out
+}
+
+pub struct CmdCount {
+    pub name: str,
+    pub calls: u64,
+}

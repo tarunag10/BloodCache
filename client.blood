@@ -1,0 +1,102 @@
+namespace blood_cache
+
+// Minimal RESP client used by the CLI, the REPL and `bench --live`. Blocking sockets only.
+
+pub fn client_connect(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let r: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
+    } catch {
+        _ => .None
+    }
+    r
+}
+
+pub fn client_close(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends one command and reads one reply.
+pub fn client_command(fd: std.os.Fd, args: [Vec<u8>]) -> Option<Reply> needs { std.sys.Net } {
+    let wire: Vec<u8> = encode_command(args)
+    let sent: bool = try {
+        std.sys.Net.send(fd, wire.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !sent { return .None }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        match parse_reply(rx.view_of()) {
+            ReplyParsed.Done { reply, used } => {
+                let _ = used
+                return .Some(reply)
+            }
+            ReplyParsed.Bad { msg } => return .Some(Reply.Err(msg)),
+            ReplyParsed.NeedMore => {
+                let got: Option<u64> = try {
+                    .Some(std.sys.Net.recv_upto(fd, mut rx, 65_536u64)?)
+                } catch {
+                    _ => .None
+                }
+                match got {
+                    .Some(n) => {
+                        if n == 0u64 {
+                            match parse_reply(rx.view_of()) {
+                                ReplyParsed.Done { reply, used } => {
+                                    let _ = used
+                                    return .Some(reply)
+                                }
+                                _ => return .None,
+                            }
+                        }
+                    }
+                    .None => return .None,
+                }
+            }
+        }
+    }
+}
+
+/// Sends `wire` (one or more pipelined commands) and reads exactly `want` replies.
+/// Returns the elapsed ns, or .None on a socket error.
+pub fn client_pipeline(fd: std.os.Fd, wire: [u8], want: u64) -> Option<u64> needs { std.sys.Net } {
+    let t0: u64 = std.perf.now_ns()
+    let sent: bool = try {
+        std.sys.Net.send(fd, wire)?
+        true
+    } catch {
+        _ => false
+    }
+    if !sent { return .None }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let seen: u64 = 0u64
+    while seen < want {
+        match parse_reply(rx.view_of()) {
+            ReplyParsed.Done { reply, used } => {
+                let _ = reply
+                rx.consume(used)
+                seen += 1u64
+            }
+            ReplyParsed.Bad { msg } => {
+                let _ = msg
+                return .None
+            }
+            ReplyParsed.NeedMore => {
+                let got: Option<u64> = try {
+                    .Some(std.sys.Net.recv_upto(fd, mut rx, 262_144u64)?)
+                } catch {
+                    _ => .None
+                }
+                match got {
+                    .Some(n) => {
+                        if n == 0u64 { return .None }
+                    }
+                    .None => return .None,
+                }
+            }
+        }
+    }
+    let t1: u64 = std.perf.now_ns()
+    .Some(t1 - t0)
+}
