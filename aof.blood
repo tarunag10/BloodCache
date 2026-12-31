@@ -1,0 +1,211 @@
+namespace blood_cache
+
+// AOF: append-only command log as RESP arrays, replay, and rewrite compaction. Pure functions;
+// the file I/O lives in the server. fsync policy (`always` | `everysec` | `no`) is a server concern:
+// the server fsyncs the append file after every write batch for `always`, once per second for
+// `everysec`, and never for `no`.
+
+/// The commands to append for one executed write command, in their canonical replay form:
+///   * SET is logged with its post-command value and an absolute `PXAT` when the key has a TTL
+///     (NX/XX/KEEPTTL resolved), and omitted when the write did not happen (nil reply).
+///   * EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT become `PEXPIREAT k <abs ms>` or `DEL k` when they
+///     deleted an already-existing key.
+///   * PERSIST is logged only when it cleared a TTL.
+///   * SPOP logs the member it popped as `SREM k member`, so replay is deterministic.
+///   * every other mutating command is logged verbatim.
+pub fn aof_commands(mut db: Db, args: [Vec<u8>], reply: Reply, now_ms: u64) -> Vec<Vec<Vec<u8>>> {
+    let out: Vec<Vec<Vec<u8>>> = Vec.new<Vec<Vec<u8>>>()
+    let name: str = aupper(args, 0u64)
+    if !is_write_command(name) { return out }
+    let cmd: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(args.len() + 2u64)
+    for i in 0..args.len() { cmd.push(dup_bytes(args[i].view_of())) }
+    if name == "SET" {
+        let ok: bool = match reply { Reply.Simple(s) => s == "OK", _ => false }
+        if !ok { return out }
+        let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return out }
+        // drop options, re-add the absolute expiry from the stored entry
+        let base: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(5u64)
+        base.push(dup_bytes(args[0].view_of()))
+        base.push(dup_bytes(args[1].view_of()))
+        base.push(dup_bytes(args[2].view_of()))
+        if db.lookup(key, now_ms) is .Some(e) {
+            if e.expire_at_ms != 0u64 {
+                base.push(std.bytes.of_str("PXAT"))
+                let b: Vec<u8> = Vec.new<u8>()
+                push_u64_dec(mut b, e.expire_at_ms)
+                base.push(b)
+            }
+        }
+        out.push(base)
+        return out
+    }
+    if name == "EXPIRE" || name == "PEXPIRE" || name == "EXPIREAT" || name == "PEXPIREAT" {
+        let applied: bool = match reply { Reply.Int(i) => i == 1i64, _ => false }
+        if !applied { return out }
+        let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return out }
+        let fix: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(3u64)
+        match db.lookup(key, now_ms) {
+            .Some(e) => {
+                fix.push(std.bytes.of_str("PEXPIREAT"))
+                fix.push(dup_bytes(args[1].view_of()))
+                let b: Vec<u8> = Vec.new<u8>()
+                push_u64_dec(mut b, e.expire_at_ms)
+                fix.push(b)
+            }
+            .None => {
+                fix.push(std.bytes.of_str("DEL"))
+                fix.push(dup_bytes(args[1].view_of()))
+            }
+        }
+        out.push(fix)
+        return out
+    }
+    if name == "PERSIST" {
+        let applied: bool = match reply { Reply.Int(i) => i == 1i64, _ => false }
+        if !applied { return out }
+        out.push(cmd)
+        return out
+    }
+    if name == "SPOP" {
+        match reply {
+            Reply.Bulk(m) => {
+                let c: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(3u64)
+                c.push(std.bytes.of_str("SREM"))
+                c.push(dup_bytes(args[1].view_of()))
+                c.push(m.clone())
+                out.push(c)
+            }
+            _ => ()
+        }
+        return out
+    }
+    out.push(cmd)
+    out
+}
+
+/// Wraps canonical commands as one contiguous RESP append buffer.
+pub fn encode_commands(cmds: Vec<Vec<Vec<u8>>>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for i in 0..cmds.len() {
+        let wire: Vec<u8> = encode_command(cmds[i].view_of())
+        out.push_bytes(wire.view_of())
+    }
+    out
+}
+
+/// Replays a log buffer into a fresh database. Stops at the first incomplete or malformed record
+/// (a torn tail from a crash mid-append) and keeps every record before it. Runs with `now_ms = 0`
+/// so absolute expiries are restored exactly; the server sweeps expired keys afterwards.
+pub fn replay(bytes: [u8], maxmemory: u64) -> Db {
+    let db: Db = Db.new_with(maxmemory)
+    let pos: u64 = 0u64
+    while pos < bytes.len() {
+        match parse(bytes[pos..bytes.len()]) {
+            Parsed.Ok { args, used } => {
+                if used == 0u64 { break }
+                if args.len() > 0u64 {
+                    let _ = exec(mut db, args.view_of(), 0u64)
+                }
+                pos += used
+            }
+            Parsed.NeedMore => break,
+            Parsed.Bad { msg } => {
+                let _ = msg
+                break
+            }
+        }
+    }
+    db
+}
+
+/// Compaction: minimal commands (SET / RPUSH / HSET / SADD / ZADD in chunks, plus PEXPIREAT for
+/// keys with a TTL) that rebuild the current live keyspace from empty.
+pub fn rewrite(mut db: Db, now_ms: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let keys: Vec<str> = all_keys_sorted(db, now_ms)
+    for k in keys {
+        let e: Entry = match db.lookup(k, now_ms) {
+            .Some(x) => x,
+            .None => continue,
+        }
+        let exp: u64 = e.expire_at_ms
+        match e.value {
+            Value.Str(v) => {
+                let cmd: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(3u64)
+                cmd.push(std.bytes.of_str("SET"))
+                cmd.push(std.bytes.of_str(k))
+                cmd.push(v)
+                emit(mut out, cmd)
+            }
+            Value.List(items) => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let cmd: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(items.len() - i + 2u64)
+                    cmd.push(std.bytes.of_str("RPUSH"))
+                    cmd.push(std.bytes.of_str(k))
+                    let end: u64 = if i + 500u64 < items.len() { i + 500u64 } else { items.len() }
+                    for j in i..end { cmd.push(items[j].clone()) }
+                    emit(mut out, cmd)
+                    i = end
+                }
+            }
+            Value.Hash(fs) => {
+                let i: u64 = 0u64
+                while i < fs.len() {
+                    let cmd: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(2u64)
+                    cmd.push(std.bytes.of_str("HSET"))
+                    cmd.push(std.bytes.of_str(k))
+                    let end: u64 = if i + 500u64 < fs.len() { i + 500u64 } else { fs.len() }
+                    for j in i..end {
+                        cmd.push(fs[j].f.clone())
+                        cmd.push(fs[j].v.clone())
+                    }
+                    emit(mut out, cmd)
+                    i = end
+                }
+            }
+            Value.Set(xs) => {
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    let cmd: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(xs.len() - i + 2u64)
+                    cmd.push(std.bytes.of_str("SADD"))
+                    cmd.push(std.bytes.of_str(k))
+                    let end: u64 = if i + 500u64 < xs.len() { i + 500u64 } else { xs.len() }
+                    for j in i..end { cmd.push(xs[j].clone()) }
+                    emit(mut out, cmd)
+                    i = end
+                }
+            }
+            Value.ZSet(xs) => {
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    let cmd: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(2u64)
+                    cmd.push(std.bytes.of_str("ZADD"))
+                    cmd.push(std.bytes.of_str(k))
+                    let end: u64 = if i + 250u64 < xs.len() { i + 250u64 } else { xs.len() }
+                    for j in i..end {
+                        cmd.push(std.bytes.of_str(fmt_f64(xs[j].score)))
+                        cmd.push(xs[j].member.clone())
+                    }
+                    emit(mut out, cmd)
+                    i = end
+                }
+            }
+        }
+        if exp != 0u64 {
+            let cmd: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(3u64)
+            cmd.push(std.bytes.of_str("PEXPIREAT"))
+            cmd.push(std.bytes.of_str(k))
+            let b: Vec<u8> = Vec.new<u8>()
+            push_u64_dec(mut b, exp)
+            cmd.push(b)
+            emit(mut out, cmd)
+        }
+    }
+    out
+}
+
+fn emit(mut out: Vec<u8>, cmd: Vec<Vec<u8>>) {
+    let wire: Vec<u8> = encode_command(cmd.view_of())
+    out.push_bytes(wire.view_of())
+}

@@ -1,0 +1,175 @@
+namespace blood_cache
+
+// AOF tests: replay equals live state, torn tails, rewrite compaction, TTL preservation.
+
+fn apply_logged(mut db: Db, mut log: Vec<u8>, line: str, now: u64) -> Reply {
+    let args: Vec<Vec<u8>> = args_from_line(line)
+    let r: Reply = exec(mut db, args.view_of(), now)
+    let cmds: Vec<Vec<Vec<u8>>> = aof_commands(mut db, args.view_of(), r.clone(), now)
+    let wire: Vec<u8> = encode_commands(cmds)
+    log.push_bytes(wire.view_of())
+    let tx_cmds: Vec<Vec<Vec<u8>>> = take_last_tx(mut db)
+    if tx_cmds.len() > 0u64 {
+        let tx_wire: Vec<u8> = encode_commands(tx_cmds)
+        log.push_bytes(tx_wire.view_of())
+    }
+    r
+}
+
+fn build_state(mut log: Vec<u8>) -> Db {
+    let db: Db = Db.new()
+    let _ = apply_logged(mut db, mut log, "SET a 1", 1000u64)
+    let _ = apply_logged(mut db, mut log, "SET b hello EX 100", 1000u64)
+    let _ = apply_logged(mut db, mut log, "INCR n", 1000u64)
+    let _ = apply_logged(mut db, mut log, "INCR n", 1000u64)
+    let _ = apply_logged(mut db, mut log, "APPEND a xyz", 1000u64)
+    let _ = apply_logged(mut db, mut log, "RPUSH l a b c", 1000u64)
+    let _ = apply_logged(mut db, mut log, "LPOP l", 1000u64)
+    let _ = apply_logged(mut db, mut log, "HSET h f1 v1 f2 v2", 1000u64)
+    let _ = apply_logged(mut db, mut log, "HDEL h f1", 1000u64)
+    let _ = apply_logged(mut db, mut log, "SADD s a b c", 1000u64)
+    let _ = apply_logged(mut db, mut log, "SREM s a", 1000u64)
+    let _ = apply_logged(mut db, mut log, "SPOP s", 1000u64)
+    let _ = apply_logged(mut db, mut log, "ZADD z 1 a 2 b 3.5 c", 1000u64)
+    let _ = apply_logged(mut db, mut log, "ZREM z a", 1000u64)
+    let _ = apply_logged(mut db, mut log, "EXPIRE a 50", 1000u64)
+    let _ = apply_logged(mut db, mut log, "PERSIST n", 1000u64)
+    let _ = apply_logged(mut db, mut log, "SET gone v PX 5", 1000u64)
+    let _ = apply_logged(mut db, mut log, "DEL b", 1000u64)
+    let _ = apply_logged(mut db, mut log, "SET c 1 NX", 1000u64)
+    let _ = apply_logged(mut db, mut log, "SET c 2 NX", 1000u64)
+    let _ = apply_logged(mut db, mut log, "SET c 3 XX", 1000u64)
+    let _ = apply_logged(mut db, mut log, "RENAME c c2", 1000u64)
+    let _ = apply_logged(mut db, mut log, "LPUSH l2 x y", 1000u64)
+    let _ = apply_logged(mut db, mut log, "LTRIM_NOT_A_COMMAND", 1000u64)
+    // non-write commands log nothing
+    let _ = apply_logged(mut db, mut log, "GET a", 1000u64)
+    let _ = apply_logged(mut db, mut log, "MULTI", 1000u64)
+    let _ = apply_logged(mut db, mut log, "SET tx1 1", 1000u64)
+    let _ = apply_logged(mut db, mut log, "EXEC", 1000u64)
+    db
+}
+
+test "aof replay equals live state across every type" {
+    let log: Vec<u8> = Vec.new<u8>()
+    let db: Db = build_state(mut log)
+    assert log.len() > 0u64
+    let back: Db = replay(log.view_of(), DEFAULT_MAXMEMORY)
+    let live: str = snapshot_text(db, 3000u64)
+    let replayed: str = snapshot_text(back, 3000u64)
+    assert live == replayed
+    assert live.contains("a | exp=")
+    assert live.len() > 0u64
+    // the transaction's inner SET was logged (MULTI/EXEC themselves are not)
+    assert replayed.contains("tx1 | exp=0 | str[1]=0x31")
+}
+
+test "aof replay keeps absolute TTLs and sweeps nothing early" {
+    let log: Vec<u8> = Vec.new<u8>()
+    let db: Db = Db.new()
+    let _ = apply_logged(mut db, mut log, "SET ttlk v EX 100", 5000u64)
+    let back: Db = replay(log.view_of(), DEFAULT_MAXMEMORY)
+    let live_snap: str = snapshot_text(db, 6000u64)
+    let back_snap: str = snapshot_text(back, 6000u64)
+    assert live_snap == back_snap
+    assert live_snap.contains("exp=105000")
+    // a killed TTL is logged as PEXPIREAT and a deleted key as DEL
+    let log2: Vec<u8> = Vec.new<u8>()
+    let db2: Db = Db.new()
+    let _ = apply_logged(mut db2, mut log2, "SET k v", 5000u64)
+    let _ = apply_logged(mut db2, mut log2, "PEXPIRE k 2500", 5000u64)
+    let _ = apply_logged(mut db2, mut log2, "SET k2 v", 5000u64)
+    let _ = apply_logged(mut db2, mut log2, "EXPIRE k2 0", 5000u64)
+    let back2: Db = replay(log2.view_of(), DEFAULT_MAXMEMORY)
+    assert snapshot_text(back2, 6000u64) == snapshot_text(db2, 6000u64)
+    assert snapshot_text(back2, 6000u64).contains("exp=7500")
+}
+
+test "aof torn tail is tolerated" {
+    let log: Vec<u8> = Vec.new<u8>()
+    let db: Db = build_state(mut log)
+    let full: str = snapshot_text(db, 3000u64)
+    let tail_cmd: Vec<u8> = encode_command(args_of(["SET", "tail", "value"]).view_of())
+    // half of the next command, then nothing
+    let partial: u64 = tail_cmd.len() / 2u64
+    let torn: Vec<u8> = Vec.new<u8>()
+    torn.push_bytes(log.view_of())
+    torn.push_bytes(tail_cmd[0u64..partial])
+    let back: Db = replay(torn.view_of(), DEFAULT_MAXMEMORY)
+    assert snapshot_text(back, 3000u64) == full
+    // a complete command followed by garbage: the complete one is kept, the garbage ignored
+    let with_garbage: Vec<u8> = Vec.new<u8>()
+    with_garbage.push_bytes(log.view_of())
+    with_garbage.push_bytes(tail_cmd.view_of())
+    with_garbage.push_bytes(b"*3\r\n$3\r\nSET\r\n$5\r\nab")
+    let back2: Db = replay(with_garbage.view_of(), DEFAULT_MAXMEMORY)
+    let s2: str = snapshot_text(back2, 3000u64)
+    assert s2 != full
+    assert s2.contains("tail | exp=0 | str[5]=0x76616c7565")
+    // truncated log at an arbitrary byte also replays its prefix without failing
+    let cut: u64 = log.len() - 3u64
+    let back3: Db = replay(log.view_of()[0u64..cut], DEFAULT_MAXMEMORY)
+    assert snapshot_text(back3, 3000u64).len() > 0u64
+}
+
+test "aof rewrite compacts and replays to the same state" {
+    let log: Vec<u8> = Vec.new<u8>()
+    let db: Db = build_state(mut log)
+    let rw: Vec<u8> = rewrite(mut db, 3000u64)
+    let back: Db = replay(rw.view_of(), DEFAULT_MAXMEMORY)
+    assert snapshot_text(back, 3000u64) == snapshot_text(db, 3000u64)
+    // compact: the rewritten log drops overwritten history and is smaller than the append log
+    assert rw.len() < log.len()
+    // rewrite emits one SET per string key with its final value
+    let text: str = std.text.from_utf8_lossy(rw.view_of())
+    assert text.contains("SET")
+    assert !text.contains("INCR")
+    assert !text.contains("SPOP")
+    assert !text.contains("DEL")
+    // expired keys are not rewritten
+    let live_now: str = snapshot_text(db, 3000u64)
+    assert !live_now.contains("gone |")
+    assert !text.contains("gone")
+    // list, hash, set and zset rebuild with RPUSH / HSET / SADD / ZADD
+    assert text.contains("RPUSH")
+    assert text.contains("HSET")
+    assert text.contains("SADD")
+    assert text.contains("ZADD")
+    assert text.contains("PEXPIREAT")
+    // an empty db rewrites to nothing
+    let empty: Db = Db.new()
+    assert rewrite(mut empty, 1000u64).len() == 0u64
+}
+
+test "aof rewrite chunks large collections under the 1024-argument protocol limit" {
+    let log: Vec<u8> = Vec.new<u8>()
+    let db: Db = Db.new()
+    for i in 0..600u64 {
+        let _ = apply_logged(mut db, mut log, "SADD big m${i}", 1000u64)
+    }
+    let rw: Vec<u8> = rewrite(mut db, 2000u64)
+    let mut_back: Db = replay(rw.view_of(), DEFAULT_MAXMEMORY)
+    assert snapshot_text(mut_back, 2000u64) == snapshot_text(db, 2000u64)
+    let text: str = std.text.from_utf8_lossy(rw.view_of())
+    assert text.contains("SADD")
+    // 600 members chunked at 500 -> two SADD commands
+    let n: u64 = count_needle(text, "SADD")
+    assert n == 2u64
+    let card: Reply = exec(mut mut_back, args_from_line("SCARD big").view_of(), 2000u64)
+    assert int_of(card) == 600i64
+}
+
+fn count_needle(text: str, needle: str) -> u64 {
+    let raw: [u8] = text
+    let nd: [u8] = needle
+    let n: u64 = 0u64
+    let at: u64 = 0u64
+    while true {
+        let found: u64 = std.bytes.find(raw, at, raw.len(), nd)
+        if found >= raw.len() { break }
+        n += 1u64
+        at = found + nd.len()
+        if at >= raw.len() { break }
+    }
+    n
+}

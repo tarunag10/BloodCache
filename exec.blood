@@ -603,8 +603,9 @@ priv fn cmd_exec(mut db: Db, now: u64, conn: u64) -> Reply {
     let out: Vec<Reply> = Vec.with_capacity<Reply>(tx.queued.len())
     for i in 0..tx.queued.len() {
         let item: Vec<Vec<u8>> = tx.queued[i]
-        db.last_tx.push(item.clone())
         let r: Reply = run_command(mut db, item.view_of(), now, conn)
+        let canon: Vec<Vec<Vec<u8>>> = aof_commands(mut db, item.view_of(), r.clone(), now)
+        for c in canon { db.last_tx.push(c.clone()) }
         out.push(r)
     }
     Reply.Array(out)

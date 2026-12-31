@@ -425,3 +425,82 @@ pub fn sub_remove(mut db: Db, conn: u64, channel: str) -> u64 {
 pub fn conn_channels(db: Db, conn: u64) -> Vec<str> {
     db.conn_subs.lookup<u64, Vec<str>>(conn) ?? Vec.new<str>()
 }
+
+// ---------------------------------------------------------------- deterministic rendering
+
+fn hex_into(bytes: [u8], mut b: std.text.Builder) {
+    let digits: str = "0123456789abcdef"
+    let raw: [u8] = digits
+    for i in 0..bytes.len() {
+        let x: u8 = bytes[i]
+        let hi: u64 = (x >> 4u8).to_u64()
+        let lo: u64 = (x & 15u8).to_u64()
+        b.push_byte(raw[hi])
+        b.push_byte(raw[lo])
+    }
+}
+
+fn value_text_into(v: Value, mut b: std.text.Builder) {
+    match v {
+        Value.Str(bytes) => {
+            b.push_str("str[${bytes.len()}]=0x")
+            hex_into(bytes.view_of(), mut b)
+        }
+        Value.List(xs) => {
+            b.push_str("list[${xs.len()}]=(")
+            for i in 0..xs.len() {
+                if i > 0u64 { b.push_str(",") }
+                hex_into(xs[i].view_of(), mut b)
+            }
+            b.push_str(")")
+        }
+        Value.Hash(fs) => {
+            b.push_str("hash[${fs.len()}]=(")
+            for i in 0..fs.len() {
+                if i > 0u64 { b.push_str(",") }
+                hex_into(fs[i].f.view_of(), mut b)
+                b.push_str("=")
+                hex_into(fs[i].v.view_of(), mut b)
+            }
+            b.push_str(")")
+        }
+        Value.Set(xs) => {
+            b.push_str("set[${xs.len()}]=(")
+            for i in 0..xs.len() {
+                if i > 0u64 { b.push_str(",") }
+                hex_into(xs[i].view_of(), mut b)
+            }
+            b.push_str(")")
+        }
+        Value.ZSet(xs) => {
+            b.push_str("zset[${xs.len()}]=(")
+            for i in 0..xs.len() {
+                if i > 0u64 { b.push_str(",") }
+                b.push_str(fmt_f64(xs[i].score))
+                b.push_str(":")
+                hex_into(xs[i].member.view_of(), mut b)
+            }
+            b.push_str(")")
+        }
+    }
+}
+
+/// Canonical text of the live keyspace (sorted keys, exact value bytes as hex, absolute expiry).
+/// Two databases with the same live state render identical text; used by the AOF tests and the
+/// admin key listing.
+pub fn snapshot_text(db: Db, now_ms: u64) -> str {
+    let keys: Vec<str> = all_keys_sorted(db, now_ms)
+    let b: std.text.Builder = std.text.Builder.with_capacity(keys.len() * 64u64 + 16u64)
+    for k in keys {
+        match db.map.lookup_str<Entry>(k) {
+            .Some(e) => {
+                b.push_str(k)
+                b.push_str(" | exp=${e.expire_at_ms} | ")
+                value_text_into(e.value, mut b)
+                b.push_str("\n")
+            }
+            .None => ()
+        }
+    }
+    b.finish()
+}
