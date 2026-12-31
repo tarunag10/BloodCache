@@ -23,7 +23,7 @@ pub fn astr(args: [Vec<u8>], i: u64) -> Option<str> {
 pub fn aupper(args: [Vec<u8>], i: u64) -> str {
     match astr(args, i) {
         .Some(s) => std.text.ascii_upper_str(s),
-        .None => "".clone(),
+        .None => "",
     }
 }
 
@@ -283,7 +283,7 @@ priv fn dispatch(mut db: Db, name: str, args: [Vec<u8>], now: u64, conn: u64) ->
         "EXEC" => cmd_exec(mut db, now, conn),
         "DISCARD" => cmd_discard(mut db, conn),
         "INFO" => {
-            let section: str = astr(args, 1u64) ?? "".clone()
+            let section: str = astr(args, 1u64) ?? ""
             Reply.Bulk(std.bytes.of_str(info_text(db, now, section)))
         }
         "CONFIG" => cmd_config(mut db, args, now),
@@ -452,7 +452,7 @@ priv fn cmd_type(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
 }
 
 priv fn cmd_keys(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
-    let pat: str = astr(args, 1u64) ?? "".clone()
+    let pat: str = astr(args, 1u64) ?? ""
     let ks: Vec<str> = keys_matching(db, pat, now)
     let out: Vec<Reply> = Vec.with_capacity<Reply>(ks.len())
     for k in ks { out.push(Reply.Bulk(std.bytes.of_str(k))) }
@@ -464,14 +464,14 @@ priv fn cmd_scan(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
         .Some(c) => if c < 0i64 { return Reply.Err("ERR invalid cursor") } else { c.to_u64() },
         .None => return Reply.Err("ERR invalid cursor"),
     }
-    let pat: str = "*".clone()
+    let pat: str = "*"
     let count: u64 = 10u64
     let i: u64 = 2u64
     while i < args.len() {
         let opt: str = aupper(args, i)
         if opt == "MATCH" {
             if i + 1u64 >= args.len() { return err_syntax() }
-            pat = astr(args, i + 1u64) ?? "*".clone()
+            pat = astr(args, i + 1u64) ?? "*"
             i += 2u64
         } else if opt == "COUNT" {
             if i + 1u64 >= args.len() { return err_syntax() }
@@ -635,7 +635,7 @@ priv fn cmd_config(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
     let sub: str = aupper(args, 1u64)
     if sub == "GET" {
         if args.len() != 3u64 { return err_arity("CONFIG") }
-        let param: str = std.text.ascii_lower_str(astr(args, 2u64) ?? "".clone())
+        let param: str = std.text.ascii_lower_str(astr(args, 2u64) ?? "")
         let pair: Vec<Reply> = Vec.new<Reply>()
         let all: bool = param == "*" || param == "all"
         if all || param == "maxmemory" {
@@ -664,8 +664,8 @@ priv fn cmd_config(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
     }
     if sub == "SET" {
         if args.len() != 4u64 { return err_arity("CONFIG") }
-        let param: str = std.text.ascii_lower_str(astr(args, 2u64) ?? "".clone())
-        let val: str = astr(args, 3u64) ?? "".clone()
+        let param: str = std.text.ascii_lower_str(astr(args, 2u64) ?? "")
+        let val: str = astr(args, 3u64) ?? ""
         if param == "maxmemory" {
             let n: u64 = std.num.parse_u64(val) catch {
                 std.Malformed { .. } => return Reply.Err("ERR CONFIG SET failed (invalid argument)"),
@@ -737,7 +737,7 @@ priv fn cmd_unsubscribe(mut db: Db, args: [Vec<u8>], conn: u64) -> Reply {
 }
 
 priv fn cmd_publish(mut db: Db, args: [Vec<u8>]) -> Reply {
-    let ch: str = astr(args, 1u64) ?? "".clone()
+    let ch: str = astr(args, 1u64) ?? ""
     let msg: Vec<u8> = arg_bytes(args, 2u64)
     let conns: Vec<u64> = db.channels.lookup_str<Vec<u64>>(ch) ?? Vec.new<u64>()
     if conns.len() == 0u64 { return Reply.Int(0i64) }

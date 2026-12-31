@@ -50,7 +50,7 @@ pub fn world_new(maxmemory: u64, now_ms: u64) -> World {
         next_conn: 1u64,
         active_conns: 0u64,
         total_conns: 0u64,
-        aof_dir: "".clone(),
+        aof_dir: "",
         aof_on: false,
         aof_bytes: 0u64,
         aof_appends: 0u64,
@@ -82,7 +82,7 @@ pub fn world_load(dir: str, maxmemory: u64, now_ms: u64) -> World needs { std.sy
         let loaded: Db = replay(bytes.view_of(), maxmemory)
         wm.db = loaded
         let _ = expire_due(mut wm.db, now_ms)
-        wm.db.appendfsync = "everysec".clone()
+        wm.db.appendfsync = "everysec"
     }
     wm
 }
@@ -426,8 +426,8 @@ fn http_dispatch(world: std.sync.Shared<std.sync.Mutex<World>>, req: http.Reques
         1u32 => handle_health(world),
         2u32 => handle_info(world),
         3u32 => {
-            let q: str = std.bytes.to_str(req.query()) ?? "".clone()
-            let pattern: str = try { std.url.query_param(q.clone(), "pattern")? } catch { _ => "*".clone() }
+            let q: str = std.bytes.to_str(req.query()) ?? ""
+            let pattern: str = try { std.url.query_param(q.clone(), "pattern")? } catch { _ => "*" }
             let raw_limit: u64 = try {
                 let ls: str = std.url.query_param(q.clone(), "limit")?
                 std.num.parse_u64(ls)?
@@ -439,7 +439,7 @@ fn http_dispatch(world: std.sync.Shared<std.sync.Mutex<World>>, req: http.Reques
         }
         4u32 => handle_set_key(world, req),
         5u32 => {
-            let key: str = req.param(0u64) ?? "".clone()
+            let key: str = req.param(0u64) ?? ""
             handle_delete_key(world, key)
         }
         6u32 => handle_command(world, req),

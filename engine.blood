@@ -91,7 +91,7 @@ pub fn Db.new_with(maxmemory_bytes: u64) -> Db {
         deliveries: Vec.new<Delivery>(),
         last_tx: Vec.new<Vec<Vec<u8>>>(),
         start_ms: 0u64,
-        appendfsync: "everysec".clone(),
+        appendfsync: "everysec",
         aof_enabled: true,
     }
 }

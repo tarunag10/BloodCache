@@ -309,7 +309,7 @@ test "encode simple, error, int, bulk, nil" {
 
 test "encode binary values with NUL and CRLF bytes" {
     let v: Vec<u8> = [0u8, 13u8, 10u8, 255u8, 65u8]
-    let out: Vec<u8> = Reply.Bulk(v.clone()).to_bytes()
+    let out: Vec<u8> = Reply.Bulk(v).to_bytes()
     let want: Vec<u8> = [36u8, 53u8, 13u8, 10u8, 0u8, 13u8, 10u8, 255u8, 65u8, 13u8, 10u8]
     assert out == want
 }

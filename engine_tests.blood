@@ -25,7 +25,7 @@ fn int_of(r: Reply) -> i64 {
 }
 
 fn bulk_of(r: Reply) -> str {
-    match r { Reply.Bulk(v) => std.text.from_utf8_lossy(v.view_of()), _ => "".clone() }
+    match r { Reply.Bulk(v) => std.text.from_utf8_lossy(v.view_of()), _ => "" }
 }
 
 fn bulk_raw(r: Reply) -> Vec<u8> {
@@ -33,7 +33,7 @@ fn bulk_raw(r: Reply) -> Vec<u8> {
 }
 
 fn err_of(r: Reply) -> str {
-    match r { Reply.Err(s) => s.clone(), _ => "".clone() }
+    match r { Reply.Err(s) => s.clone(), _ => "" }
 }
 
 fn arr(r: Reply) -> Vec<Reply> {
@@ -41,7 +41,7 @@ fn arr(r: Reply) -> Vec<Reply> {
 }
 
 fn simple_of(r: Reply) -> str {
-    match r { Reply.Simple(s) => s.clone(), _ => "".clone() }
+    match r { Reply.Simple(s) => s.clone(), _ => "" }
 }
 
 test "set get del exists type dbsize" {
