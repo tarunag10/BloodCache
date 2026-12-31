@@ -1,0 +1,747 @@
+namespace blood_cache
+
+// Command engine: `exec(db, args, now_ms) -> Reply`. Pure - no sockets, files or clocks; `now_ms`
+// and the connection id are injected. Every command family arity is declared in `command_arity`,
+// which the MULTI queue also uses to reject malformed commands at queue time.
+
+pub fn dup_bytes(a: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(a.len())
+    out.push_bytes(a)
+    out
+}
+
+/// Argument `i` of a command as text. Keys, channels and command names must be valid UTF-8.
+pub fn astr(args: [Vec<u8>], i: u64) -> Option<str> {
+    if i >= args.len() { return .None }
+    let s: str = std.bytes.to_str(args[i].view_of()) catch {
+        _ => return .None
+    }
+    .Some(s)
+}
+
+/// Argument `i` upper-cased (ASCII) for command names and option keywords.
+pub fn aupper(args: [Vec<u8>], i: u64) -> str {
+    match astr(args, i) {
+        .Some(s) => std.text.ascii_upper_str(s),
+        .None => "".clone(),
+    }
+}
+
+pub fn aint(args: [Vec<u8>], i: u64) -> Option<i64> {
+    if i >= args.len() { return .None }
+    let v: i64 = std.num.parse_i64_bytes(args[i].view_of()) catch {
+        _ => return .None
+    }
+    .Some(v)
+}
+
+pub fn afloat(args: [Vec<u8>], i: u64) -> Option<f64> {
+    if i >= args.len() { return .None }
+    let v: f64 = std.num.parse_f64_bytes(args[i].view_of()) catch {
+        _ => return .None
+    }
+    if std.f64.is_nan(v) { return .None }
+    .Some(v)
+}
+
+pub fn arg_bytes(args: [Vec<u8>], i: u64) -> Vec<u8> {
+    if i >= args.len() { return Vec.new<u8>() }
+    dup_bytes(args[i].view_of())
+}
+
+pub fn invalid_key() -> Reply {
+    Reply.Err("ERR invalid key: keys must be valid UTF-8")
+}
+
+/// Redis-compatible decimal rendering of a score: integral values print without a fraction.
+pub fn fmt_f64(x: f64) -> str {
+    let is_int: bool = x == std.f64.floor(x)
+    if is_int && x > -9007199254740992.0f64 && x < 9007199254740992.0f64 {
+        let i: i64 = x.to_i64()
+        let b: Vec<u8> = Vec.new<u8>()
+        push_i64_dec(mut b, i)
+        return std.text.from_utf8_lossy(b.view_of())
+    }
+    "${x}"
+}
+
+/// (min_args, max_args) with max 0 meaning unlimited; includes the command name itself.
+pub fn command_arity(name: str) -> Option<(u64, u64)> {
+    match name {
+        "PING" => .Some((1u64, 2u64)),
+        "ECHO" => .Some((2u64, 2u64)),
+        "QUIT" => .Some((1u64, 1u64)),
+        "SET" => .Some((3u64, 0u64)),
+        "GET" => .Some((2u64, 2u64)),
+        "DEL" => .Some((2u64, 0u64)),
+        "EXISTS" => .Some((2u64, 0u64)),
+        "EXPIRE" => .Some((3u64, 3u64)),
+        "PEXPIRE" => .Some((3u64, 3u64)),
+        "EXPIREAT" => .Some((3u64, 3u64)),
+        "PEXPIREAT" => .Some((3u64, 3u64)),
+        "PERSIST" => .Some((2u64, 2u64)),
+        "TTL" => .Some((2u64, 2u64)),
+        "PTTL" => .Some((2u64, 2u64)),
+        "TYPE" => .Some((2u64, 2u64)),
+        "KEYS" => .Some((2u64, 2u64)),
+        "SCAN" => .Some((2u64, 0u64)),
+        "RENAME" => .Some((3u64, 3u64)),
+        "DBSIZE" => .Some((1u64, 1u64)),
+        "FLUSHDB" => .Some((1u64, 1u64)),
+        "INCR" => .Some((2u64, 2u64)),
+        "DECR" => .Some((2u64, 2u64)),
+        "INCRBY" => .Some((3u64, 3u64)),
+        "DECRBY" => .Some((3u64, 3u64)),
+        "APPEND" => .Some((3u64, 3u64)),
+        "STRLEN" => .Some((2u64, 2u64)),
+        "LPUSH" => .Some((3u64, 0u64)),
+        "RPUSH" => .Some((3u64, 0u64)),
+        "LPOP" => .Some((2u64, 3u64)),
+        "RPOP" => .Some((2u64, 3u64)),
+        "LRANGE" => .Some((4u64, 4u64)),
+        "LLEN" => .Some((2u64, 2u64)),
+        "LINDEX" => .Some((3u64, 3u64)),
+        "HSET" => .Some((4u64, 0u64)),
+        "HGET" => .Some((3u64, 3u64)),
+        "HDEL" => .Some((3u64, 0u64)),
+        "HGETALL" => .Some((2u64, 2u64)),
+        "HKEYS" => .Some((2u64, 2u64)),
+        "HVALS" => .Some((2u64, 2u64)),
+        "HLEN" => .Some((2u64, 2u64)),
+        "HEXISTS" => .Some((3u64, 3u64)),
+        "SADD" => .Some((3u64, 0u64)),
+        "SREM" => .Some((3u64, 0u64)),
+        "SMEMBERS" => .Some((2u64, 2u64)),
+        "SISMEMBER" => .Some((3u64, 3u64)),
+        "SCARD" => .Some((2u64, 2u64)),
+        "SPOP" => .Some((2u64, 2u64)),
+        "ZADD" => .Some((4u64, 0u64)),
+        "ZSCORE" => .Some((3u64, 3u64)),
+        "ZRANGE" => .Some((4u64, 0u64)),
+        "ZREM" => .Some((3u64, 0u64)),
+        "ZCARD" => .Some((2u64, 2u64)),
+        "MULTI" => .Some((1u64, 1u64)),
+        "EXEC" => .Some((1u64, 1u64)),
+        "DISCARD" => .Some((1u64, 1u64)),
+        "INFO" => .Some((1u64, 2u64)),
+        "CONFIG" => .Some((2u64, 0u64)),
+        "SAVE" => .Some((1u64, 1u64)),
+        "BGREWRITEAOF" => .Some((1u64, 1u64)),
+        "SUBSCRIBE" => .Some((2u64, 0u64)),
+        "UNSUBSCRIBE" => .Some((1u64, 0u64)),
+        "PUBLISH" => .Some((3u64, 3u64)),
+        _ => .None,
+    }
+}
+
+/// True for commands that mutate the keyspace (and so are AOF candidates).
+pub fn is_write_command(name: str) -> bool {
+    match name {
+        "SET" | "DEL" | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST" | "RENAME"
+        | "FLUSHDB" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "APPEND" | "LPUSH" | "RPUSH"
+        | "LPOP" | "RPOP" | "HSET" | "HDEL" | "SADD" | "SREM" | "SPOP" | "ZADD" | "ZREM" => true,
+        _ => false,
+    }
+}
+
+priv fn validate(name: str, argc: u64) -> Option<Reply> {
+    match command_arity(name) {
+        .None => .Some(Reply.Err("ERR unknown command '${name}'")),
+        .Some(bounds) => {
+            if argc < bounds.0 || (bounds.1 != 0u64 && argc > bounds.1) { .Some(err_arity(name)) } else { .None }
+        }
+    }
+}
+
+pub fn Db.in_multi(db: Db, conn: u64) -> bool {
+    match db.txns.lookup<u64, Tx>(conn) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Executes one command for connection 0.
+pub fn exec(mut db: Db, args: [Vec<u8>], now_ms: u64) -> Reply {
+    exec_conn(mut db, args, now_ms, 0u64)
+}
+
+/// Executes one command for `conn_id`: handles MULTI queueing, counters, then dispatches.
+pub fn exec_conn(mut db: Db, args: [Vec<u8>], now_ms: u64, conn_id: u64) -> Reply {
+    if args.len() == 0u64 { return Reply.Err("ERR empty command") }
+    let name: str = aupper(args, 0u64)
+    if db.start_ms == 0u64 { db.start_ms = now_ms }
+    db.commands_processed += 1u64
+    db.record_command(name)
+    if db.in_multi(conn_id) && name != "EXEC" && name != "DISCARD" && name != "MULTI" && name != "QUIT" {
+        if validate(name, args.len()) is .Some(e) {
+            match db.txns.lookup<u64, Tx>(conn_id) {
+                .Some(t) => {
+                    let _ = db.txns.put(conn_id, Tx { queued: t.queued, abort: true })
+                }
+                .None => ()
+            }
+            return e
+        }
+        let copied: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(args.len())
+        for i in 0..args.len() { copied.push(dup_bytes(args[i].view_of())) }
+        match db.txns.lookup<u64, Tx>(conn_id) {
+            .Some(t) => {
+                let q: Vec<Vec<Vec<u8>>> = t.queued
+                q.push(copied)
+                let _ = db.txns.put(conn_id, Tx { queued: q, abort: t.abort })
+            }
+            .None => ()
+        }
+        return Reply.Simple("QUEUED")
+    }
+    run_command(mut db, args, now_ms, conn_id)
+}
+
+/// Dispatches one already-validated command (used by `exec_conn` and by EXEC for queued items).
+pub fn run_command(mut db: Db, args: [Vec<u8>], now_ms: u64, conn_id: u64) -> Reply {
+    let name: str = aupper(args, 0u64)
+    if validate(name, args.len()) is .Some(e) { return e }
+    let reply: Reply = dispatch(mut db, name, args, now_ms, conn_id)
+    if is_write_command(name) {
+        db.dirty += 1u64
+        let _ = evict_if_needed(mut db, now_ms)
+    }
+    reply
+}
+
+priv fn dispatch(mut db: Db, name: str, args: [Vec<u8>], now: u64, conn: u64) -> Reply {
+    match name {
+        "PING" => {
+            if args.len() == 1u64 { Reply.pong() } else { Reply.Bulk(arg_bytes(args, 1u64)) }
+        }
+        "ECHO" => Reply.Bulk(arg_bytes(args, 1u64)),
+        "QUIT" => Reply.ok(),
+        "SET" => cmd_set(mut db, args, now, conn),
+        "GET" => cmd_get(mut db, args, now),
+        "DEL" => cmd_del(mut db, args, now),
+        "EXISTS" => cmd_exists(mut db, args, now),
+        "EXPIRE" => cmd_expire(mut db, args, now, false, false),
+        "PEXPIRE" => cmd_expire(mut db, args, now, true, false),
+        "EXPIREAT" => cmd_expire(mut db, args, now, false, true),
+        "PEXPIREAT" => cmd_expire(mut db, args, now, true, true),
+        "PERSIST" => cmd_persist(mut db, args, now),
+        "TTL" => cmd_ttl(mut db, args, now, false),
+        "PTTL" => cmd_ttl(mut db, args, now, true),
+        "TYPE" => cmd_type(mut db, args, now),
+        "KEYS" => cmd_keys(mut db, args, now),
+        "SCAN" => cmd_scan(mut db, args, now),
+        "RENAME" => cmd_rename(mut db, args, now),
+        "DBSIZE" => Reply.Int(db.len().to_i64()),
+        "FLUSHDB" => {
+            db.map.clear()
+            db.used_bytes = 0u64
+            Reply.ok()
+        }
+        "INCR" => cmd_incr(mut db, args, now, 1i64),
+        "DECR" => cmd_incr(mut db, args, now, -1i64),
+        "INCRBY" => cmd_incrby(mut db, args, now, false),
+        "DECRBY" => cmd_incrby(mut db, args, now, true),
+        "APPEND" => cmd_append(mut db, args, now),
+        "STRLEN" => cmd_strlen(mut db, args, now),
+        "LPUSH" => cmd_lpush(mut db, args, now, false),
+        "RPUSH" => cmd_lpush(mut db, args, now, true),
+        "LPOP" => cmd_lpop(mut db, args, now, false),
+        "RPOP" => cmd_lpop(mut db, args, now, true),
+        "LRANGE" => cmd_lrange(mut db, args, now),
+        "LLEN" => cmd_llen(mut db, args, now),
+        "LINDEX" => cmd_lindex(mut db, args, now),
+        "HSET" => cmd_hset(mut db, args, now),
+        "HGET" => cmd_hget(mut db, args, now),
+        "HDEL" => cmd_hdel(mut db, args, now),
+        "HGETALL" => cmd_hgetall(mut db, args, now, 0u64),
+        "HKEYS" => cmd_hgetall(mut db, args, now, 1u64),
+        "HVALS" => cmd_hgetall(mut db, args, now, 2u64),
+        "HLEN" => cmd_hlen(mut db, args, now),
+        "HEXISTS" => cmd_hexists(mut db, args, now),
+        "SADD" => cmd_sadd(mut db, args, now),
+        "SREM" => cmd_srem(mut db, args, now),
+        "SMEMBERS" => cmd_smembers(mut db, args, now),
+        "SISMEMBER" => cmd_sismember(mut db, args, now),
+        "SCARD" => cmd_scard(mut db, args, now),
+        "SPOP" => cmd_spop(mut db, args, now),
+        "ZADD" => cmd_zadd(mut db, args, now),
+        "ZSCORE" => cmd_zscore(mut db, args, now),
+        "ZRANGE" => cmd_zrange(mut db, args, now),
+        "ZREM" => cmd_zrem(mut db, args, now),
+        "ZCARD" => cmd_zcard(mut db, args, now),
+        "MULTI" => cmd_multi(mut db, conn),
+        "EXEC" => cmd_exec(mut db, now, conn),
+        "DISCARD" => cmd_discard(mut db, conn),
+        "INFO" => {
+            let section: str = astr(args, 1u64) ?? "".clone()
+            Reply.Bulk(std.bytes.of_str(info_text(db, now, section)))
+        }
+        "CONFIG" => cmd_config(mut db, args, now),
+        "SAVE" => {
+            db.dirty = 0u64
+            Reply.ok()
+        }
+        "BGREWRITEAOF" => Reply.Simple("Background append only file rewriting started"),
+        "SUBSCRIBE" => cmd_subscribe(mut db, args, conn),
+        "UNSUBSCRIBE" => cmd_unsubscribe(mut db, args, conn),
+        "PUBLISH" => cmd_publish(mut db, args),
+        _ => Reply.Err("ERR unknown command '${name}'"),
+    }
+}
+
+/// Records that `conn` is done: drops its MULTI queue and subscriptions.
+pub fn forget_conn(mut db: Db, conn: u64) {
+    let _ = db.txns.remove(conn)
+    let chans: Vec<str> = db.conn_subs.lookup<u64, Vec<str>>(conn) ?? Vec.new<str>()
+    for c in chans {
+        let _ = sub_remove(mut db, conn, c.clone())
+    }
+}
+
+// ---------------------------------------------------------------- strings and keyspace
+
+priv fn cmd_set(mut db: Db, args: [Vec<u8>], now: u64, conn: u64) -> Reply {
+    let _ = conn
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let val: Vec<u8> = arg_bytes(args, 2u64)
+    let nx: bool = false
+    let xx: bool = false
+    let keep_ttl: bool = false
+    let has_exp: bool = false
+    let exp_at: u64 = 0u64
+    let i: u64 = 3u64
+    while i < args.len() {
+        let opt: str = aupper(args, i)
+        if opt == "NX" {
+            nx = true
+            i += 1u64
+        } else if opt == "XX" {
+            xx = true
+            i += 1u64
+        } else if opt == "KEEPTTL" {
+            keep_ttl = true
+            i += 1u64
+        } else if opt == "EX" || opt == "PX" || opt == "EXAT" || opt == "PXAT" {
+            if i + 1u64 >= args.len() { return err_syntax() }
+            let n: i64 = match aint(args, i + 1u64) { .Some(x) => x, .None => return err_not_int() }
+            if n <= 0i64 || n > 9_000_000_000_000i64 { return Reply.Err("ERR invalid expire time in 'set' command") }
+            let ms: u64 = if opt == "EX" { n.to_u64() * 1000u64 } else { n.to_u64() }
+            exp_at = if opt == "EX" || opt == "PX" { now + ms } else { ms }
+            has_exp = true
+            i += 2u64
+        } else {
+            return err_syntax()
+        }
+    }
+    if nx && xx { return err_syntax() }
+    let old: Option<Entry> = db.lookup(key, now)
+    let exists: bool = old is .Some(_)
+    if (nx && exists) || (xx && !exists) { return Reply.Nil }
+    let ttl_at: u64 = if has_exp {
+        exp_at
+    } else if keep_ttl {
+        match old { .Some(e) => e.expire_at_ms, .None => 0u64 }
+    } else { 0u64 }
+    db.store(key, move Value.Str(val), ttl_at, now)
+    Reply.ok()
+}
+
+priv fn cmd_get(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    match db.lookup(key, now) {
+        .None => {
+            db.misses += 1u64
+            Reply.Nil
+        }
+        .Some(e) => match e.value {
+            Value.Str(v) => {
+                db.hits += 1u64
+                Reply.Bulk(v)
+            }
+            _ => err_wrongtype(),
+        }
+    }
+}
+
+priv fn cmd_del(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let n: i64 = 0i64
+    for i in 1..args.len() {
+        let key: str = match astr(args, i) { .Some(k) => k, .None => continue }
+        if db.lookup(key, now) is .Some(_) {
+            if db.remove_key(key) { n += 1i64 }
+        }
+    }
+    Reply.Int(n)
+}
+
+priv fn cmd_exists(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let n: i64 = 0i64
+    for i in 1..args.len() {
+        let key: str = match astr(args, i) { .Some(k) => k, .None => continue }
+        if db.lookup(key, now) is .Some(_) { n += 1i64 }
+    }
+    Reply.Int(n)
+}
+
+/// EXPIRE / PEXPIRE / EXPIREAT / PEXPIREAT. `ms_unit`: argument is milliseconds; `absolute`:
+/// argument is an absolute unix timestamp rather than a relative amount.
+priv fn cmd_expire(mut db: Db, args: [Vec<u8>], now: u64, ms_unit: bool, absolute: bool) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let n: i64 = match aint(args, 2u64) { .Some(x) => x, .None => return err_not_int() }
+    if db.lookup(key, now) is .None { return Reply.Int(0i64) }
+    let ms: u64 = if ms_unit {
+        if n > 9_000_000_000_000i64 { return Reply.Err("ERR invalid expire time") }
+        if n < 0i64 { 0u64 } else { n.to_u64() }
+    } else {
+        if n > 9_000_000_000_000i64 { return Reply.Err("ERR invalid expire time") }
+        if n < 0i64 { 0u64 } else { n.to_u64() * 1000u64 }
+    }
+    if n <= 0i64 {
+        let _ = db.remove_key(key)
+        return Reply.Int(1i64)
+    }
+    let at: u64 = if absolute { ms } else { now + ms }
+    if at <= now {
+        let _ = db.remove_key(key)
+        return Reply.Int(1i64)
+    }
+    let _ = db.set_expire(key, at, now)
+    Reply.Int(1i64)
+}
+
+priv fn cmd_persist(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    match db.lookup(key, now) {
+        .None => Reply.Int(0i64),
+        .Some(e) => {
+            if e.expire_at_ms == 0u64 { return Reply.Int(0i64) }
+            let _ = db.set_expire(key, 0u64, now)
+            Reply.Int(1i64)
+        }
+    }
+}
+
+priv fn cmd_ttl(mut db: Db, args: [Vec<u8>], now: u64, ms: bool) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    match db.lookup(key, now) {
+        .None => Reply.Int(-2i64),
+        .Some(e) => {
+            if e.expire_at_ms == 0u64 { return Reply.Int(-1i64) }
+            let left: u64 = if e.expire_at_ms > now { e.expire_at_ms - now } else { 0u64 }
+            if ms { Reply.Int(left.to_i64()) } else { Reply.Int(((left + 999u64) / 1000u64).to_i64()) }
+        }
+    }
+}
+
+priv fn cmd_type(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    match db.lookup(key, now) {
+        .None => Reply.Simple("none"),
+        .Some(e) => Reply.Simple(Value.type_name(e.value)),
+    }
+}
+
+priv fn cmd_keys(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let pat: str = astr(args, 1u64) ?? "".clone()
+    let ks: Vec<str> = keys_matching(db, pat, now)
+    let out: Vec<Reply> = Vec.with_capacity<Reply>(ks.len())
+    for k in ks { out.push(Reply.Bulk(std.bytes.of_str(k))) }
+    Reply.Array(out)
+}
+
+priv fn cmd_scan(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let cursor: u64 = match aint(args, 1u64) {
+        .Some(c) => if c < 0i64 { return Reply.Err("ERR invalid cursor") } else { c.to_u64() },
+        .None => return Reply.Err("ERR invalid cursor"),
+    }
+    let pat: str = "*".clone()
+    let count: u64 = 10u64
+    let i: u64 = 2u64
+    while i < args.len() {
+        let opt: str = aupper(args, i)
+        if opt == "MATCH" {
+            if i + 1u64 >= args.len() { return err_syntax() }
+            pat = astr(args, i + 1u64) ?? "*".clone()
+            i += 2u64
+        } else if opt == "COUNT" {
+            if i + 1u64 >= args.len() { return err_syntax() }
+            let n: i64 = match aint(args, i + 1u64) { .Some(x) => x, .None => return err_not_int() }
+            if n <= 0i64 { return err_syntax() }
+            count = n.to_u64()
+            i += 2u64
+        } else {
+            return err_syntax()
+        }
+    }
+    let all: Vec<str> = all_keys_sorted(db, now)
+    let start: u64 = if cursor > all.len() { all.len() } else { cursor }
+    let pat_b: [u8] = pat
+    let out: Vec<Reply> = Vec.new<Reply>()
+    let j: u64 = start
+    let examined: u64 = 0u64
+    while j < all.len() && examined < count {
+        let kb: [u8] = all[j]
+        if glob_match(pat_b, kb) { out.push(Reply.Bulk(std.bytes.of_str(all[j]))) }
+        j += 1u64
+        examined += 1u64
+    }
+    let next: u64 = if j >= all.len() { 0u64 } else { j }
+    let cur_bytes: Vec<u8> = Vec.new<u8>()
+    push_u64_dec(mut cur_bytes, next)
+    Reply.Array([Reply.Bulk(cur_bytes), Reply.Array(out)])
+}
+
+priv fn cmd_rename(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let from: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let to: str = match astr(args, 2u64) { .Some(k) => k, .None => return invalid_key() }
+    let e: Entry = match db.lookup(from, now) {
+        .Some(x) => x,
+        .None => return Reply.Err("ERR no such key"),
+    }
+    if std.text.cmp(from, to) == .Equal { return Reply.ok() }
+    let _ = db.remove_key(to)
+    let _ = db.remove_key(from)
+    db.store(to, move e.value, e.expire_at_ms, now)
+    Reply.ok()
+}
+
+priv fn cmd_incr(mut db: Db, args: [Vec<u8>], now: u64, delta: i64) -> Reply {
+    incr_by(mut db, args, now, delta)
+}
+
+priv fn cmd_incrby(mut db: Db, args: [Vec<u8>], now: u64, negate: bool) -> Reply {
+    let d: i64 = match aint(args, 2u64) { .Some(x) => x, .None => return err_not_int() }
+    let mut_delta: i64 = d
+    if negate {
+        let neg: Option<i64> = try { .Some(std.i64.checked_sub(0i64, d)?) } catch { std.Overflow { .. } => .None }
+        match neg {
+            .Some(x) => { mut_delta = x }
+            .None => return Reply.Err("ERR increment or decrement would overflow"),
+        }
+    }
+    incr_by(mut db, args, now, mut_delta)
+}
+
+priv fn incr_by(mut db: Db, args: [Vec<u8>], now: u64, delta: i64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let old: Option<Entry> = db.lookup(key, now)
+    let cur: i64 = match old {
+        .None => 0i64,
+        .Some(e) => match e.value {
+            Value.Str(v) => {
+                let parsed: Option<i64> = try { .Some(std.num.parse_i64_bytes(v.view_of())?) } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None
+                }
+                match parsed {
+                    .Some(x) => x,
+                    .None => return err_not_int(),
+                }
+            }
+            _ => return err_wrongtype(),
+        },
+    }
+    let sum: Option<i64> = try { .Some(std.i64.checked_add(cur, delta)?) } catch { std.Overflow { .. } => .None }
+    let next: i64 = match sum {
+        .Some(v) => v,
+        .None => return Reply.Err("ERR increment or decrement would overflow"),
+    }
+    let keep: u64 = match old { .Some(e) => e.expire_at_ms, .None => 0u64 }
+    let b: Vec<u8> = Vec.new<u8>()
+    push_i64_dec(mut b, next)
+    db.store(key, move Value.Str(b), keep, now)
+    Reply.Int(next)
+}
+
+priv fn cmd_append(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let extra: Vec<u8> = arg_bytes(args, 2u64)
+    let old: Option<Entry> = db.lookup(key, now)
+    let keep: u64 = match old { .Some(e) => e.expire_at_ms, .None => 0u64 }
+    let v: Vec<u8> = match old {
+        .None => Vec.new<u8>(),
+        .Some(e) => match e.value {
+            Value.Str(x) => x,
+            _ => return err_wrongtype(),
+        },
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(v.len() + extra.len())
+    out.push_bytes(v.view_of())
+    out.push_bytes(extra.view_of())
+    let n: u64 = out.len()
+    db.store(key, move Value.Str(out), keep, now)
+    Reply.Int(n.to_i64())
+}
+
+priv fn cmd_strlen(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    match db.lookup(key, now) {
+        .None => Reply.Int(0i64),
+        .Some(e) => match e.value {
+            Value.Str(v) => Reply.Int(v.len().to_i64()),
+            _ => err_wrongtype(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- transactions, config, pub/sub
+
+priv fn cmd_multi(mut db: Db, conn: u64) -> Reply {
+    if db.in_multi(conn) { return Reply.Err("ERR MULTI calls can not be nested") }
+    let _ = db.txns.put(conn, Tx { queued: Vec.new<Vec<Vec<u8>>>(), abort: false })
+    Reply.ok()
+}
+
+priv fn cmd_exec(mut db: Db, now: u64, conn: u64) -> Reply {
+    let tx: Tx = match db.txns.lookup<u64, Tx>(conn) {
+        .Some(t) => t,
+        .None => return Reply.Err("ERR EXEC without MULTI"),
+    }
+    let _ = db.txns.remove(conn)
+    db.last_tx = Vec.new<Vec<Vec<u8>>>()
+    if tx.abort { return Reply.Err("EXECABORT Transaction discarded because of previous errors.") }
+    let out: Vec<Reply> = Vec.with_capacity<Reply>(tx.queued.len())
+    for i in 0..tx.queued.len() {
+        let item: Vec<Vec<u8>> = tx.queued[i]
+        db.last_tx.push(item.clone())
+        let r: Reply = run_command(mut db, item.view_of(), now, conn)
+        out.push(r)
+    }
+    Reply.Array(out)
+}
+
+pub fn take_last_tx(mut db: Db) -> Vec<Vec<Vec<u8>>> {
+    std.mem.replace<Vec<Vec<Vec<u8>>>>(mut db.last_tx, Vec.new<Vec<Vec<u8>>>())
+}
+
+priv fn cmd_discard(mut db: Db, conn: u64) -> Reply {
+    if !db.in_multi(conn) { return Reply.Err("ERR DISCARD without MULTI") }
+    let _ = db.txns.remove(conn)
+    Reply.ok()
+}
+
+priv fn cmd_config(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let sub: str = aupper(args, 1u64)
+    if sub == "GET" {
+        if args.len() != 3u64 { return err_arity("CONFIG") }
+        let param: str = std.text.ascii_lower_str(astr(args, 2u64) ?? "".clone())
+        let pair: Vec<Reply> = Vec.new<Reply>()
+        let all: bool = param == "*" || param == "all"
+        if all || param == "maxmemory" {
+            pair.push(Reply.Bulk(std.bytes.of_str("maxmemory")))
+            let b: Vec<u8> = Vec.new<u8>()
+            push_u64_dec(mut b, db.maxmemory_bytes)
+            pair.push(Reply.Bulk(b))
+        }
+        if all || param == "appendonly" {
+            pair.push(Reply.Bulk(std.bytes.of_str("appendonly")))
+            pair.push(Reply.Bulk(std.bytes.of_str(if db.aof_enabled { "yes" } else { "no" })))
+        }
+        if all || param == "appendfsync" {
+            pair.push(Reply.Bulk(std.bytes.of_str("appendfsync")))
+            pair.push(Reply.Bulk(std.bytes.of_str(db.appendfsync)))
+        }
+        if all || param == "maxmemory-policy" || param == "maxmemory_policy" {
+            pair.push(Reply.Bulk(std.bytes.of_str("maxmemory-policy")))
+            pair.push(Reply.Bulk(std.bytes.of_str("allkeys-lru")))
+        }
+        if all || param == "save" {
+            pair.push(Reply.Bulk(std.bytes.of_str("save")))
+            pair.push(Reply.Bulk(std.bytes.of_str("")))
+        }
+        return Reply.Array(pair)
+    }
+    if sub == "SET" {
+        if args.len() != 4u64 { return err_arity("CONFIG") }
+        let param: str = std.text.ascii_lower_str(astr(args, 2u64) ?? "".clone())
+        let val: str = astr(args, 3u64) ?? "".clone()
+        if param == "maxmemory" {
+            let n: u64 = std.num.parse_u64(val) catch {
+                std.Malformed { .. } => return Reply.Err("ERR CONFIG SET failed (invalid argument)"),
+                std.Overflow { .. } => return Reply.Err("ERR CONFIG SET failed (invalid argument)")
+            }
+            db.maxmemory_bytes = n
+            let _ = evict_if_needed(mut db, now)
+            return Reply.ok()
+        }
+        if param == "appendfsync" {
+            if val != "always" && val != "everysec" && val != "no" {
+                return Reply.Err("ERR CONFIG SET failed (invalid argument)")
+            }
+            db.appendfsync = val.clone()
+            return Reply.ok()
+        }
+        return Reply.Err("ERR Unsupported CONFIG parameter: ${param}")
+    }
+    Reply.Err("ERR unknown subcommand '${sub}'")
+}
+
+priv fn cmd_subscribe(mut db: Db, args: [Vec<u8>], conn: u64) -> Reply {
+    let out: Vec<Reply> = Vec.with_capacity<Reply>(args.len())
+    let n: u64 = 0u64
+    for i in 1..args.len() {
+        let ch: str = match astr(args, i) { .Some(c) => c, .None => continue }
+        n = sub_add(mut db, conn, ch)
+        out.push(Reply.Array([
+            Reply.Bulk(std.bytes.of_str("subscribe")),
+            Reply.Bulk(std.bytes.of_str(ch)),
+            Reply.Int(n.to_i64()),
+        ]))
+    }
+    Reply.Array(out)
+}
+
+priv fn cmd_unsubscribe(mut db: Db, args: [Vec<u8>], conn: u64) -> Reply {
+    let out: Vec<Reply> = Vec.new<Reply>()
+    if args.len() > 1u64 {
+        for i in 1..args.len() {
+            let ch: str = match astr(args, i) { .Some(c) => c, .None => continue }
+            let n: u64 = sub_remove(mut db, conn, ch)
+            out.push(Reply.Array([
+                Reply.Bulk(std.bytes.of_str("unsubscribe")),
+                Reply.Bulk(std.bytes.of_str(ch)),
+                Reply.Int(n.to_i64()),
+            ]))
+        }
+    } else {
+        let chans: Vec<str> = conn_channels(db, conn)
+        if chans.len() == 0u64 {
+            out.push(Reply.Array([
+                Reply.Bulk(std.bytes.of_str("unsubscribe")),
+                Reply.Nil,
+                Reply.Int(0i64),
+            ]))
+        } else {
+            for c in chans {
+                let n: u64 = sub_remove(mut db, conn, c.clone())
+                out.push(Reply.Array([
+                    Reply.Bulk(std.bytes.of_str("unsubscribe")),
+                    Reply.Bulk(std.bytes.of_str(c)),
+                    Reply.Int(n.to_i64()),
+                ]))
+            }
+        }
+    }
+    Reply.Array(out)
+}
+
+priv fn cmd_publish(mut db: Db, args: [Vec<u8>]) -> Reply {
+    let ch: str = astr(args, 1u64) ?? "".clone()
+    let msg: Vec<u8> = arg_bytes(args, 2u64)
+    let conns: Vec<u64> = db.channels.lookup_str<Vec<u64>>(ch) ?? Vec.new<u64>()
+    if conns.len() == 0u64 { return Reply.Int(0i64) }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(64u64 + msg.len())
+    payload.push_bytes(b"*3\r\n$7\r\nmessage\r\n$")
+    push_u64_dec(mut payload, ch.len())
+    payload.push_bytes(b"\r\n")
+    payload.push_bytes(ch)
+    payload.push_bytes(b"\r\n$")
+    push_u64_dec(mut payload, msg.len())
+    payload.push_bytes(b"\r\n")
+    payload.push_bytes(msg.view_of())
+    payload.push_bytes(b"\r\n")
+    for c in conns {
+        db.deliveries.push(Delivery { conn: c, payload: payload.clone() })
+    }
+    Reply.Int(conns.len().to_i64())
+}

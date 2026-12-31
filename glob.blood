@@ -1,0 +1,138 @@
+namespace blood_cache
+
+/// Glob matcher for KEYS / SCAN MATCH, over raw bytes. Supported syntax:
+///   `*`      zero or more bytes
+///   `?`      exactly one byte
+///   `[abc]`  one byte from the set; ranges `a-z` and negation `[^a]` / `[!a]` are supported
+/// There are no `\` escapes: a backslash is a literal byte. A malformed `[` class (no closing
+/// `]`) never matches, like Redis.
+pub fn glob_match(pattern: [u8], text: [u8]) -> bool {
+    match_at(pattern, 0u64, text, 0u64)
+}
+
+priv fn match_at(p: [u8], p0: u64, s: [u8], s0: u64) -> bool {
+    let pi: u64 = p0
+    let si: u64 = s0
+    while true {
+        if pi >= p.len() {
+            return si >= s.len()
+        }
+        let c: u8 = p[pi]
+        if c == 42u8 {
+            // `*`: collapse runs, then try every split point.
+            let pj: u64 = pi + 1u64
+            while pj < p.len() && p[pj] == 42u8 { pj += 1u64 }
+            if pj >= p.len() { return true }
+            let k: u64 = si
+            while k <= s.len() {
+                if match_at(p, pj, s, k) { return true }
+                k += 1u64
+            }
+            return false
+        }
+        if c == 63u8 {
+            if si >= s.len() { return false }
+            pi += 1u64
+            si += 1u64
+            continue
+        }
+        if c == 91u8 {
+            // Character class `[...]`.
+            let cls: ClassResult = class_end(p, pi)
+            if !cls.valid { return false }
+            if si >= s.len() { return false }
+            if !class_has(p, pi, cls.end, s[si]) { return false }
+            pi = cls.end
+            si += 1u64
+            continue
+        }
+        if si >= s.len() { return false }
+        if s[si] != c { return false }
+        pi += 1u64
+        si += 1u64
+    }
+    false
+}
+
+priv struct ClassResult {
+    end: u64,
+    valid: bool,
+}
+
+/// Finds the index just past the closing `]` of the class starting at `p[at] == '['`.
+priv fn class_end(p: [u8], at: u64) -> ClassResult {
+    let i: u64 = at + 1u64
+    if i < p.len() && (p[i] == 94u8 || p[i] == 33u8) {
+        // A leading `^`/`!` negates and is not itself a member; `[]` rules keep `]` literal first.
+        i += 1u64
+    }
+    if i < p.len() && p[i] == 93u8 { i += 1u64 }
+    while i < p.len() {
+        if p[i] == 93u8 { return ClassResult { end: i + 1u64, valid: true } }
+        i += 1u64
+    }
+    ClassResult { end: at, valid: false }
+}
+
+/// Whether `ch` is in the class spanning `p[at]` (the `[`) .. `p[end - 1]` (the `]`).
+priv fn class_has(p: [u8], at: u64, end: u64, ch: u8) -> bool {
+    let i: u64 = at + 1u64
+    let negate: bool = false
+    let hit: bool = false
+    if i + 1u64 < end && (p[i] == 94u8 || p[i] == 33u8) {
+        negate = true
+        i += 1u64
+    }
+    if negate { hit = false } else { hit = false }
+    while i + 1u64 < end {
+        let lo: u8 = p[i]
+        if i + 2u64 < end && p[i + 1u64] == 45u8 {
+            let hi: u8 = p[i + 2u64]
+            if ch >= lo && ch <= hi { hit = true }
+            i += 3u64
+        } else {
+            if ch == lo { hit = true }
+            i += 1u64
+        }
+    }
+    if negate { !hit } else { hit }
+}
+
+test "glob literal and question mark" {
+    assert glob_match(b"hello", b"hello")
+    assert !glob_match(b"hello", b"hell")
+    assert glob_match(b"h?llo", b"hello")
+    assert !glob_match(b"h?llo", b"hllo")
+}
+
+test "glob star positions" {
+    assert glob_match(b"*", b"")
+    assert glob_match(b"*", b"anything")
+    assert glob_match(b"h*", b"hello")
+    assert glob_match(b"*o", b"hello")
+    assert glob_match(b"h*o", b"hello")
+    assert glob_match(b"*ell*", b"hello")
+    assert glob_match(b"*x*", b"hello") == false
+    assert glob_match(b"a**b", b"ab")
+    assert glob_match(b"", b"") == true
+    assert glob_match(b"", b"x") == false
+}
+
+test "glob character classes" {
+    assert glob_match(b"h[ae]llo", b"hello")
+    assert glob_match(b"h[ae]llo", b"hallo")
+    assert !glob_match(b"h[ae]llo", b"hillo")
+    assert glob_match(b"h[^e]llo", b"hallo")
+    assert !glob_match(b"h[^e]llo", b"hello")
+    assert glob_match(b"[a-c]x", b"bx")
+    assert !glob_match(b"[a-c]x", b"dx")
+    assert !glob_match(b"[abc", b"a")
+    assert !glob_match(b"h\\*", b"hello")
+}
+
+test "glob on keys from real-ish patterns" {
+    assert glob_match(b"user:*", b"user:1")
+    assert !glob_match(b"user:*", b"session:1")
+    assert glob_match(b"key/?", b"key/7")
+    assert !glob_match(b"key/?", b"key/77")
+}

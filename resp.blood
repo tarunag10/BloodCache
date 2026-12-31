@@ -1,0 +1,456 @@
+namespace blood_cache
+
+/// RESP2 wire codec: client command parser (multibulk + inline), reply encoder, and the reply
+/// value the engine returns. Pure: no effects, no I/O, tested under `blood test --engine vm`.
+pub const MAX_BULK_BYTES: u64 = 524_288
+pub const MAX_ARGS: u64 = 1024
+pub const MAX_INLINE_BYTES: u64 = 65_536
+
+/// One reply to a command. Serialized by `Reply.to_bytes`.
+pub enum Reply {
+    Simple(str),
+    Err(str),
+    Int(i64),
+    Bulk(Vec<u8>),
+    Nil,
+    Array(Vec<Reply>),
+}
+
+pub fn Reply.ok() -> Reply { Reply.Simple("OK") }
+pub fn Reply.pong() -> Reply { Reply.Simple("PONG") }
+
+/// Redis-style error reply from a message without the leading `ERR ` prefix decision: `err` is the
+/// full error code + text, e.g. "WRONGTYPE Operation against a key ..." or "ERR syntax error".
+pub fn err(msg: str) -> Reply { Reply.Err(msg.clone()) }
+
+pub fn err_arity(cmd: str) -> Reply {
+    Reply.Err("ERR wrong number of arguments for '${std.text.ascii_lower_str(cmd)}' command")
+}
+
+pub fn err_wrongtype() -> Reply {
+    Reply.Err("WRONGTYPE Operation against a key holding the wrong kind of value")
+}
+
+pub fn err_not_int() -> Reply {
+    Reply.Err("ERR value is not an integer or out of range")
+}
+
+pub fn err_syntax() -> Reply {
+    Reply.Err("ERR syntax error")
+}
+
+/// Result of parsing one command out of a stream buffer.
+pub enum Parsed {
+    Ok { args: Vec<Vec<u8>>, used: u64 },
+    NeedMore,
+    Bad { msg: str },
+}
+
+priv fn push_u64_dec(mut out: Vec<u8>, x: u64) {
+    if x == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let v: u64 = x
+    while v > 0u64 {
+        digits[n] = 48u8 + (v % 10u64).to_u8()
+        v = v / 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push_byte(digits[n])
+    }
+}
+
+pub fn Reply.push_into(r: Reply, mut out: Vec<u8>) {
+    match r {
+        Reply.Simple(s) => {
+            out.push_byte(43u8)
+            out.push_bytes(s)
+            out.push_bytes(b"\r\n")
+        }
+        Reply.Err(s) => {
+            out.push_byte(45u8)
+            out.push_bytes(s)
+            out.push_bytes(b"\r\n")
+        }
+        Reply.Int(i) => {
+            out.push_byte(58u8)
+            push_i64_dec(mut out, i)
+            out.push_bytes(b"\r\n")
+        }
+        Reply.Bulk(v) => {
+            out.push_byte(36u8)
+            push_u64_dec(mut out, v.len())
+            out.push_bytes(b"\r\n")
+            out.push_bytes(v.view_of())
+            out.push_bytes(b"\r\n")
+        }
+        Reply.Nil => {
+            out.push_bytes(b"$-1\r\n")
+        }
+        Reply.Array(xs) => {
+            out.push_byte(42u8)
+            push_u64_dec(mut out, xs.len())
+            out.push_bytes(b"\r\n")
+            for i in 0..xs.len() {
+                Reply.push_into(xs[i], mut out)
+            }
+        }
+    }
+}
+
+pub fn Reply.to_bytes(r: Reply) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    Reply.push_into(r, mut out)
+    out
+}
+
+pub fn push_i64_dec(mut out: Vec<u8>, v: i64) {
+    if v < 0i64 {
+        out.push_byte(45u8)
+        let mag: u64 = (0i64 - (v + 1i64)).to_u64() + 1u64
+        push_u64_dec(mut out, mag)
+    } else {
+        push_u64_dec(mut out, v.to_u64())
+    }
+}
+
+/// Encodes one command as a RESP array of bulk strings (`*N\r\n$len\r\n...`). Used for AOF records
+/// and by the CLI/bench client.
+pub fn encode_command(args: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    out.push_byte(42u8)
+    push_u64_dec(mut out, args.len())
+    out.push_bytes(b"\r\n")
+    for i in 0..args.len() {
+        let a: [u8] = args[i].view_of()
+        out.push_byte(36u8)
+        push_u64_dec(mut out, a.len())
+        out.push_bytes(b"\r\n")
+        out.push_bytes(a)
+        out.push_bytes(b"\r\n")
+    }
+    out
+}
+
+/// Builds a byte-argument vector from text arguments.
+pub fn args_of(parts: [str]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(parts.len())
+    for i in 0..parts.len() {
+        out.push(std.bytes.of_str(parts[i]))
+    }
+    out
+}
+
+/// Splits a command line on ASCII whitespace (no quoting) into a byte-argument vector. Used by the
+/// CLI and the HTTP console.
+pub fn args_from_line(line: str) -> Vec<Vec<u8>> {
+    let raw: [u8] = line
+    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        while i < n && (raw[i] == 32u8 || raw[i] == 9u8 || raw[i] == 10u8 || raw[i] == 13u8) { i += 1u64 }
+        let start: u64 = i
+        while i < n && raw[i] != 32u8 && raw[i] != 9u8 && raw[i] != 10u8 && raw[i] != 13u8 { i += 1u64 }
+        if i > start {
+            let item: Vec<u8> = Vec.with_capacity<u8>(i - start)
+            item.push_bytes(raw[start..i])
+            out.push(item)
+        }
+    }
+    out
+}
+
+priv fn copy_range(buf: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(to - from)
+    out.push_bytes(buf[from..to])
+    out
+}
+
+priv fn parse_int_slice(buf: [u8], from: u64, to: u64) -> Option<i64> {
+    let s: str = std.bytes.to_str(buf[from..to]) catch {
+        _ => return .None
+    }
+    let v: i64 = std.num.parse_i64(s) catch {
+        _ => return .None
+    }
+    .Some(v)
+}
+
+/// Parses one command from the front of `buf`. Returns the argument vector and how many bytes it
+/// consumed; `NeedMore` when the buffer holds only a partial command; `Bad` on a protocol error
+/// (the caller should reply with the message and close the connection).
+pub fn parse(buf: [u8]) -> Parsed {
+    if buf.len() == 0u64 { return Parsed.NeedMore }
+    if buf[0] == 42u8 { return parse_multibulk(buf) }
+    parse_inline(buf)
+}
+
+priv fn parse_multibulk(buf: [u8]) -> Parsed {
+    let nl: u64 = std.bytes.find(buf, 1u64, buf.len(), b"\r\n")
+    if nl >= buf.len() {
+        if buf.len() > 64u64 { return Parsed.Bad { msg: "ERR Protocol error: invalid multibulk length" } }
+        return Parsed.NeedMore
+    }
+    let count: i64 = match parse_int_slice(buf, 1u64, nl) {
+        .Some(v) => v,
+        .None => return Parsed.Bad { msg: "ERR Protocol error: invalid multibulk length" },
+    }
+    if count > MAX_ARGS.to_i64() {
+        return Parsed.Bad { msg: "ERR Protocol error: too many arguments" }
+    }
+    if count <= 0i64 {
+        return Parsed.Ok { args: Vec.new<Vec<u8>>(), used: nl + 2u64 }
+    }
+    let want: u64 = count.to_u64()
+    let args: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(want)
+    let i: u64 = 0u64
+    let pos: u64 = nl + 2u64
+    while i < want {
+        if pos >= buf.len() { return Parsed.NeedMore }
+        if buf[pos] != 36u8 {
+            return Parsed.Bad { msg: "ERR Protocol error: expected '$', got something else" }
+        }
+        let bl: u64 = std.bytes.find(buf, pos + 1u64, buf.len(), b"\r\n")
+        if bl >= buf.len() { return Parsed.NeedMore }
+        let blen: i64 = match parse_int_slice(buf, pos + 1u64, bl) {
+            .Some(v) => v,
+            .None => return Parsed.Bad { msg: "ERR Protocol error: invalid bulk length" },
+        }
+        if blen < 0i64 {
+            return Parsed.Bad { msg: "ERR Protocol error: invalid bulk length" }
+        }
+        if blen.to_u64() > MAX_BULK_BYTES {
+            return Parsed.Bad { msg: "ERR Protocol error: bulk length exceeds 512 KiB" }
+        }
+        let len: u64 = blen.to_u64()
+        let start: u64 = bl + 2u64
+        if start + len + 2u64 > buf.len() { return Parsed.NeedMore }
+        args.push(copy_range(buf, start, start + len))
+        pos = start + len + 2u64
+        i += 1u64
+    }
+    Parsed.Ok { args: args, used: pos }
+}
+
+priv fn parse_inline(buf: [u8]) -> Parsed {
+    let nl: u64 = std.bytes.find_byte(buf, 0u64, buf.len(), 10u8)
+    if nl >= buf.len() {
+        if buf.len() > MAX_INLINE_BYTES { return Parsed.Bad { msg: "ERR Protocol error: too big inline request" } }
+        return Parsed.NeedMore
+    }
+    let end: u64 = if nl > 0u64 && buf[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+    let args: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let i: u64 = 0u64
+    while i < end {
+        while i < end && (buf[i] == 32u8 || buf[i] == 9u8) { i += 1u64 }
+        let start: u64 = i
+        while i < end && buf[i] != 32u8 && buf[i] != 9u8 { i += 1u64 }
+        if i > start {
+            if args.len() >= MAX_ARGS {
+                return Parsed.Bad { msg: "ERR Protocol error: too many arguments" }
+            }
+            args.push(copy_range(buf, start, i))
+        }
+    }
+    Parsed.Ok { args: args, used: nl + 1u64 }
+}
+
+/// Text rendering of a reply for the CLI / REPL (Redis-CLI-like, one line per nested element).
+pub fn Reply.text(r: Reply) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    reply_text_into(r, mut b)
+    b.finish()
+}
+
+priv fn reply_text_into(r: Reply, mut b: std.text.Builder) {
+    match r {
+        Reply.Simple(s) => b.push_str(s),
+        Reply.Err(s) => {
+            b.push_str("(error) ")
+            b.push_str(s)
+        }
+        Reply.Int(i) => {
+            let d: Vec<u8> = Vec.new<u8>()
+            push_i64_dec(mut d, i)
+            b.push_str(std.text.from_utf8_lossy(d.view_of()))
+        }
+        Reply.Bulk(v) => b.push_str(std.text.from_utf8_lossy(v.view_of())),
+        Reply.Nil => b.push_str("(nil)"),
+        Reply.Array(xs) => {
+            if xs.len() == 0u64 { b.push_str("(empty array)") } else {
+                for i in 0..xs.len() {
+                    if i > 0u64 { b.push_str("\n") }
+                    reply_text_into(xs[i], mut b)
+                }
+            }
+        }
+    }
+}
+
+test "encode simple, error, int, bulk, nil" {
+    assert Reply.Simple("OK").to_bytes() == std.bytes.of_str("+OK\r\n")
+    assert Reply.Err("ERR bad").to_bytes() == std.bytes.of_str("-ERR bad\r\n")
+    assert Reply.Int(1).to_bytes() == std.bytes.of_str(":1\r\n")
+    assert Reply.Int(-42).to_bytes() == std.bytes.of_str(":-42\r\n")
+    assert Reply.Int(0).to_bytes() == std.bytes.of_str(":0\r\n")
+    assert Reply.Nil.to_bytes() == std.bytes.of_str("$-1\r\n")
+    assert Reply.Bulk(std.bytes.of_str("hello")).to_bytes() == std.bytes.of_str("$5\r\nhello\r\n")
+    assert Reply.Bulk(Vec.new<u8>()).to_bytes() == std.bytes.of_str("$0\r\n\r\n")
+    let arr: Reply = Reply.Array([Reply.Bulk(std.bytes.of_str("a")), Reply.Int(2)])
+    assert arr.to_bytes() == std.bytes.of_str("*2\r\n$1\r\na\r\n:2\r\n")
+    assert Reply.Array(Vec.new<Reply>()).to_bytes() == std.bytes.of_str("*0\r\n")
+}
+
+test "encode binary values with NUL and CRLF bytes" {
+    let v: Vec<u8> = [0u8, 13u8, 10u8, 255u8, 65u8]
+    let out: Vec<u8> = Reply.Bulk(v.clone()).to_bytes()
+    let want: Vec<u8> = [36u8, 53u8, 13u8, 10u8, 0u8, 13u8, 10u8, 255u8, 65u8, 13u8, 10u8]
+    assert out == want
+}
+
+test "parse multibulk command" {
+    let raw: Vec<u8> = std.bytes.of_str("*3\r\n$3\r\nSET\r\n$1\r\na\r\n$5\r\nhello\r\n")
+    match parse(raw.view_of()) {
+        Parsed.Ok { args, used } => {
+            assert used == raw.len()
+            assert args.len() == 3u64
+            assert args[0] == std.bytes.of_str("SET")
+            assert args[1] == std.bytes.of_str("a")
+            assert args[2] == std.bytes.of_str("hello")
+        }
+        _ => assert false
+    }
+}
+
+test "parse binary bulk and pipelined commands consume exact bytes" {
+    let one: Vec<u8> = std.bytes.of_str("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$4\r\n")
+    let two: Vec<u8> = encode_command(args_of(["PING"]))
+    let both: Vec<u8> = Vec.new<u8>()
+    both.push_bytes(one.view_of())
+    let payload: Vec<u8> = [0u8, 1u8, 2u8, 255u8]
+    both.push_bytes(payload.view_of())
+    both.push_bytes(b"\r\n")
+    both.push_bytes(two.view_of())
+    match parse(both.view_of()) {
+        Parsed.Ok { args, used } => {
+            assert args.len() == 3u64
+            assert args[2] == payload
+            assert used == one.len() + 6u64
+            match parse(both.view_of()[used..both.len()]) {
+                Parsed.Ok { args: a2, used: u2 } => {
+                    assert a2.len() == 1u64
+                    assert a2[0] == std.bytes.of_str("PING")
+                    assert u2 == two.len()
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "parse inline command and partial buffers" {
+    let raw: Vec<u8> = std.bytes.of_str("PING\r\n")
+    match parse(raw.view_of()) {
+        Parsed.Ok { args, used } => {
+            assert used == 6u64
+            assert args.len() == 1u64
+            assert args[0] == std.bytes.of_str("PING")
+        }
+        _ => assert false
+    }
+    let raw2: Vec<u8> = std.bytes.of_str("SET  a   b\n")
+    match parse(raw2.view_of()) {
+        Parsed.Ok { args, used } => {
+            assert used == raw2.len()
+            assert args.len() == 3u64
+            assert args[2] == std.bytes.of_str("b")
+        }
+        _ => assert false
+    }
+    let part: Vec<u8> = std.bytes.of_str("*2\r\n$3\r\nGET\r\n$1\r\n")
+    match parse(part.view_of()) {
+        Parsed.NeedMore => ()
+        _ => assert false
+    }
+    let empty: Vec<u8> = Vec.new<u8>()
+    match parse(empty.view_of()) {
+        Parsed.NeedMore => ()
+        _ => assert false
+    }
+}
+
+test "protocol errors: bad multibulk, bad bulk length, oversize bulk, too many args" {
+    let bad1: Vec<u8> = std.bytes.of_str("*x\r\n")
+    match parse(bad1.view_of()) {
+        Parsed.Bad { msg } => assert msg.contains("invalid multibulk length"),
+        _ => assert false
+    }
+    let bad2: Vec<u8> = std.bytes.of_str("*1\r\n$-3\r\n")
+    match parse(bad2.view_of()) {
+        Parsed.Bad { msg } => assert msg.contains("invalid bulk length"),
+        _ => assert false
+    }
+    let bad3: Vec<u8> = std.bytes.of_str("*1\r\n$999999999\r\n")
+    match parse(bad3.view_of()) {
+        Parsed.Bad { msg } => assert msg.contains("512 KiB"),
+        _ => assert false
+    }
+    let bad4: Vec<u8> = std.bytes.of_str("*99999\r\n")
+    match parse(bad4.view_of()) {
+        Parsed.Bad { msg } => assert msg.contains("too many arguments"),
+        _ => assert false
+    }
+    let bad5: Vec<u8> = std.bytes.of_str("*1\r\n+oops\r\n")
+    match parse(bad5.view_of()) {
+        Parsed.Bad { msg } => assert msg.contains("expected '$'"),
+        _ => assert false
+    }
+    let zero: Vec<u8> = std.bytes.of_str("*0\r\n")
+    match parse(zero.view_of()) {
+        Parsed.Ok { args, used } => {
+            assert args.len() == 0u64
+            assert used == 4u64
+        }
+        _ => assert false
+    }
+}
+
+test "encode command round trips through parse" {
+    let cmd: Vec<Vec<u8>> = [std.bytes.of_str("HSET"), std.bytes.of_str("h"), std.bytes.of_str("f"), std.bytes.of_str("v")]
+    let wire: Vec<u8> = encode_command(cmd.view_of())
+    assert wire == std.bytes.of_str("*4\r\n$4\r\nHSET\r\n$1\r\nh\r\n$1\r\nf\r\n$1\r\nv\r\n")
+    match parse(wire.view_of()) {
+        Parsed.Ok { args, used } => {
+            assert used == wire.len()
+            assert args.len() == 4u64
+            assert args[3] == std.bytes.of_str("v")
+        }
+        _ => assert false
+    }
+}
+
+test "args_from_line splits on whitespace" {
+    let a: Vec<Vec<u8>> = args_from_line("  SET   a   \"1\" ")
+    assert a.len() == 3u64
+    assert a[0] == std.bytes.of_str("SET")
+    assert a[2] == std.bytes.of_str("\"1\"")
+    let empties: Vec<Vec<u8>> = args_from_line("   ")
+    assert empties.len() == 0u64
+}
+
+test "reply text rendering" {
+    assert Reply.Simple("OK").text() == "OK"
+    assert Reply.Nil.text() == "(nil)"
+    assert Reply.Int(7).text() == "7"
+    assert Reply.Int(-7).text() == "-7"
+    assert Reply.Err("ERR nope").text() == "(error) ERR nope"
+    let arr: Reply = Reply.Array([Reply.Bulk(std.bytes.of_str("a")), Reply.Int(1)])
+    assert arr.text() == "a\n1"
+}

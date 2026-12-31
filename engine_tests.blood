@@ -1,0 +1,517 @@
+namespace blood_cache
+
+// Engine unit tests: every command family, TTL with an injected clock, LRU eviction, MULTI/EXEC,
+// SCAN cursor coverage, glob KEYS and pub/sub deliveries. Pure: `blood test --engine vm`.
+
+fn run(mut db: Db, line: str, now: u64) -> Reply {
+    let args: Vec<Vec<u8>> = args_from_line(line)
+    exec(mut db, args.view_of(), now)
+}
+
+fn run_bin(mut db: Db, args: Vec<Vec<u8>>, now: u64) -> Reply {
+    exec(mut db, args.view_of(), now)
+}
+
+fn is_ok(r: Reply) -> bool {
+    match r { Reply.Simple(s) => s == "OK", _ => false }
+}
+
+fn is_nil(r: Reply) -> bool {
+    match r { Reply.Nil => true, _ => false }
+}
+
+fn int_of(r: Reply) -> i64 {
+    match r { Reply.Int(i) => i, _ => -999999i64 }
+}
+
+fn bulk_of(r: Reply) -> str {
+    match r { Reply.Bulk(v) => std.text.from_utf8_lossy(v.view_of()), _ => "".clone() }
+}
+
+fn bulk_raw(r: Reply) -> Vec<u8> {
+    match r { Reply.Bulk(v) => v.clone(), _ => Vec.new<u8>() }
+}
+
+fn err_of(r: Reply) -> str {
+    match r { Reply.Err(s) => s.clone(), _ => "".clone() }
+}
+
+fn arr(r: Reply) -> Vec<Reply> {
+    match r { Reply.Array(xs) => xs.clone(), _ => Vec.new<Reply>() }
+}
+
+fn simple_of(r: Reply) -> str {
+    match r { Reply.Simple(s) => s.clone(), _ => "".clone() }
+}
+
+test "set get del exists type dbsize" {
+    let db: Db = Db.new()
+    assert is_ok(run(mut db, "SET k v", 1000u64))
+    assert bulk_of(run(mut db, "GET k", 1000u64)) == "v"
+    assert int_of(run(mut db, "EXISTS k k missing", 1000u64)) == 2i64
+    assert simple_of(run(mut db, "TYPE k", 1000u64)) == "string"
+    assert simple_of(run(mut db, "TYPE nope", 1000u64)) == "none"
+    assert int_of(run(mut db, "DBSIZE", 1000u64)) == 1i64
+    assert int_of(run(mut db, "DEL k nope", 1000u64)) == 1i64
+    assert is_nil(run(mut db, "GET k", 1000u64))
+    assert int_of(run(mut db, "DBSIZE", 1000u64)) == 0i64
+}
+
+test "case-insensitive commands and binary-safe values" {
+    let db: Db = Db.new()
+    assert is_ok(run(mut db, "set bin v", 1u64))
+    assert bulk_of(run(mut db, "GeT bin", 1u64)) == "v"
+    let val: Vec<u8> = [0u8, 13u8, 10u8, 255u8, 0u8, 65u8]
+    let args: Vec<Vec<u8>> = [
+        std.bytes.of_str("SET"),
+        std.bytes.of_str("b"),
+        val.clone(),
+    ]
+    assert is_ok(run_bin(mut db, args, 2u64))
+    assert bulk_raw(run(mut db, "GET b", 2u64)) == val
+    assert int_of(run(mut db, "STRLEN b", 2u64)) == 6i64
+    let app: Vec<Vec<u8>> = [std.bytes.of_str("APPEND"), std.bytes.of_str("b"), [9u8, 10u8]]
+    assert int_of(run_bin(mut db, app, 2u64)) == 8i64
+    let want: Vec<u8> = [0u8, 13u8, 10u8, 255u8, 0u8, 65u8, 9u8, 10u8]
+    assert bulk_raw(run(mut db, "GET b", 2u64)) == want
+}
+
+test "set options nx xx ex px keepttl" {
+    let db: Db = Db.new()
+    assert is_nil(run(mut db, "SET a 1 XX", 1000u64))
+    assert is_ok(run(mut db, "SET a 1 NX", 1000u64))
+    assert is_nil(run(mut db, "SET a 2 NX", 1000u64))
+    assert is_ok(run(mut db, "SET a 2 XX", 1000u64))
+    assert bulk_of(run(mut db, "GET a", 1000u64)) == "2"
+    assert int_of(run(mut db, "TTL a", 1000u64)) == -1i64
+    assert is_ok(run(mut db, "SET a 3 EX 10", 1000u64))
+    assert int_of(run(mut db, "TTL a", 1000u64)) == 10i64
+    assert int_of(run(mut db, "PTTL a", 1000u64)) == 10000i64
+    assert is_ok(run(mut db, "SET a 4 KEEPTTL", 2000u64))
+    assert int_of(run(mut db, "PTTL a", 2000u64)) == 9000i64
+    assert is_ok(run(mut db, "SET a 5", 2000u64))
+    assert int_of(run(mut db, "TTL a", 2000u64)) == -1i64
+    assert is_ok(run(mut db, "SET a 6 PX 250", 2000u64))
+    assert int_of(run(mut db, "PTTL a", 2000u64)) == 250i64
+    assert is_nil(run(mut db, "SET a 7 NX EX 5", 2000u64))
+    assert err_of(run(mut db, "SET a 1 EX 0", 2000u64)).contains("invalid expire time")
+    assert err_of(run(mut db, "SET a 1 BOGUS", 2000u64)) == "ERR syntax error"
+    assert err_of(run(mut db, "SET a 1 EX", 2000u64)) == "ERR syntax error"
+    assert err_of(run(mut db, "SET a 1 EX x", 2000u64)).contains("not an integer")
+}
+
+test "expiry: lazy on access, ttl/pttl, expire_due sweep" {
+    let db: Db = Db.new()
+    assert is_ok(run(mut db, "SET k v EX 10", 1000u64))
+    assert bulk_of(run(mut db, "GET k", 5000u64)) == "v"
+    assert int_of(run(mut db, "TTL k", 5000u64)) == 6i64
+    assert bulk_of(run(mut db, "GET k", 11000u64)) == ""  // expired at 11000, GET returns nil
+    assert is_nil(run(mut db, "GET k", 11000u64))
+    assert int_of(run(mut db, "TTL k", 11000u64)) == -2i64
+    assert db.expired_keys == 1u64
+    // PEXPIRE and PERSIST
+    assert is_ok(run(mut db, "SET p 1", 1000u64))
+    assert int_of(run(mut db, "PEXPIRE p 1500", 1000u64)) == 1i64
+    assert int_of(run(mut db, "PTTL p", 1000u64)) == 1500i64
+    assert int_of(run(mut db, "PERSIST p", 1000u64)) == 1i64
+    assert int_of(run(mut db, "PTTL p", 1000u64)) == -1i64
+    assert int_of(run(mut db, "PERSIST p", 1000u64)) == 0i64
+    assert int_of(run(mut db, "EXPIRE missing 5", 1000u64)) == 0i64
+    // EXPIRE with a past/zero TTL deletes the key
+    assert int_of(run(mut db, "EXPIRE p 0", 1000u64)) == 1i64
+    assert is_nil(run(mut db, "GET p", 1000u64))
+    // active sweep
+    assert is_ok(run(mut db, "SET s1 a PX 100", 1000u64))
+    assert is_ok(run(mut db, "SET s2 b PX 500", 1000u64))
+    assert is_ok(run(mut db, "SET s3 c", 1000u64))
+    let due: Vec<str> = expire_due(mut db, 1200u64)
+    assert due.len() == 1u64
+    assert due[0] == "s1"
+    assert int_of(run(mut db, "DBSIZE", 1200u64)) == 2i64
+    let due2: Vec<str> = expire_due(mut db, 2000u64)
+    assert due2.len() == 1u64
+    assert due2[0] == "s2"
+}
+
+test "incr decr incrby decrby append strlen errors" {
+    let db: Db = Db.new()
+    assert int_of(run(mut db, "INCR counter", 1u64)) == 1i64
+    assert int_of(run(mut db, "INCR counter", 1u64)) == 2i64
+    assert int_of(run(mut db, "INCRBY counter 10", 1u64)) == 12i64
+    assert int_of(run(mut db, "DECR counter", 1u64)) == 11i64
+    assert int_of(run(mut db, "DECRBY counter 5", 1u64)) == 6i64
+    assert bulk_of(run(mut db, "GET counter", 1u64)) == "6"
+    assert is_ok(run(mut db, "SET text hello", 1u64))
+    assert err_of(run(mut db, "INCR text", 1u64)).contains("not an integer")
+    assert err_of(run(mut db, "INCRBY counter x", 1u64)).contains("not an integer")
+    assert int_of(run(mut db, "APPEND text world", 1u64)) == 10i64
+    assert bulk_of(run(mut db, "GET text", 1u64)) == "helloworld"
+    assert int_of(run(mut db, "STRLEN text", 1u64)) == 10i64
+    assert int_of(run(mut db, "STRLEN missing", 1u64)) == 0i64
+    assert int_of(run(mut db, "APPEND fresh x", 1u64)) == 1i64
+    assert bulk_of(run(mut db, "GET fresh", 1u64)) == "x"
+    // overflow
+    assert is_ok(run(mut db, "SET big 9223372036854775807", 1u64))
+    assert err_of(run(mut db, "INCR big", 1u64)).contains("overflow")
+    // TTL is preserved by INCR and APPEND
+    assert is_ok(run(mut db, "SET t 1 EX 100", 1000u64))
+    assert int_of(run(mut db, "INCR t", 1000u64)) == 2i64
+    assert int_of(run(mut db, "PTTL t", 1000u64)) == 100000i64
+}
+
+test "keys glob and rename" {
+    let db: Db = Db.new()
+    assert is_ok(run(mut db, "SET user:1 a", 1u64))
+    assert is_ok(run(mut db, "SET user:2 b", 1u64))
+    assert is_ok(run(mut db, "SET session:1 c", 1u64))
+    let ks: Vec<Reply> = arr(run(mut db, "KEYS user:*", 1u64))
+    assert ks.len() == 2u64
+    assert bulk_of(ks[0].clone()) == "user:1"
+    assert bulk_of(ks[1].clone()) == "user:2"
+    assert arr(run(mut db, "KEYS *", 1u64)).len() == 3u64
+    assert arr(run(mut db, "KEYS z*", 1u64)).len() == 0u64
+    assert is_ok(run(mut db, "RENAME user:1 user:9", 1u64))
+    assert is_nil(run(mut db, "GET user:1", 1u64))
+    assert bulk_of(run(mut db, "GET user:9", 1u64)) == "a"
+    assert err_of(run(mut db, "RENAME missing x", 1u64)) == "ERR no such key"
+    // RENAME carries the TTL
+    assert is_ok(run(mut db, "SET tmp v EX 50", 1000u64))
+    assert is_ok(run(mut db, "RENAME tmp dst", 1000u64))
+    assert int_of(run(mut db, "PTTL dst", 1000u64)) == 50000i64
+    // expired keys are not listed
+    assert is_ok(run(mut db, "SET gone v PX 10", 1000u64))
+    assert arr(run(mut db, "KEYS gone", 2000u64)).len() == 0u64
+}
+
+test "scan cursor visits every key exactly once" {
+    let db: Db = Db.new()
+    for i in 0..137u64 {
+        let _ = run(mut db, "SET item:${i} v${i}", 1u64)
+    }
+    let seen: std.Map<str, u64> = std.Map.new<str, u64>()
+    let cursor: u64 = 0u64
+    let rounds: u64 = 0u64
+    while true {
+        let args: Vec<Vec<u8>> = args_of(["SCAN", "${cursor}", "COUNT", "10"])
+        let r: Reply = run_bin(mut db, args, 1u64)
+        let parts: Vec<Reply> = arr(r)
+        assert parts.len() == 2u64
+        let next: u64 = std.num.parse_u64(bulk_of(parts[0].clone())) catch { _ => 999999u64 }
+        let items: Vec<Reply> = arr(parts[1].clone())
+        for it in items {
+            let k: str = bulk_of(it.clone())
+            let prev: u64 = seen.lookup_str<u64>(k) ?? 0u64
+            seen.put(k.clone(), prev + 1u64)
+        }
+        rounds += 1u64
+        cursor = next
+        if cursor == 0u64 { break }
+        if rounds > 200u64 { break }
+    }
+    assert seen.len() == 137u64
+    let total: u64 = 0u64
+    for k in seen.keys_view() {
+        total += seen.lookup_str<u64>(k) ?? 0u64
+    }
+    assert total == 137u64
+    assert rounds >= 14u64
+    // MATCH filters the returned keys but still walks to cursor 0
+    let a2: Vec<Vec<u8>> = args_of(["SCAN", "0", "MATCH", "item:1?", "COUNT", "1000"])
+    let r2: Vec<Reply> = arr(run_bin(mut db, a2, 1u64))
+    assert bulk_of(r2[0].clone()) == "0"
+    let matched: Vec<Reply> = arr(r2[1].clone())
+    assert matched.len() == 10u64
+    assert err_of(run(mut db, "SCAN abc", 1u64)) == "ERR invalid cursor"
+}
+
+test "wrong arity, unknown command and wrong type errors" {
+    let db: Db = Db.new()
+    assert err_of(run(mut db, "GET", 1u64)).contains("wrong number of arguments for 'get'")
+    assert err_of(run(mut db, "SET k", 1u64)).contains("wrong number of arguments for 'set'")
+    assert err_of(run(mut db, "LPOP k 1 2", 1u64)).contains("wrong number of arguments")
+    assert err_of(run(mut db, "NOPECOMMAND a", 1u64)).contains("unknown command 'NOPECOMMAND'")
+    assert is_ok(run(mut db, "SET s v", 1u64))
+    assert err_of(run(mut db, "LPUSH s x", 1u64)).contains("WRONGTYPE")
+    assert err_of(run(mut db, "HGET s f", 1u64)).contains("WRONGTYPE")
+    assert err_of(run(mut db, "SADD s x", 1u64)).contains("WRONGTYPE")
+    assert err_of(run(mut db, "ZADD s 1 x", 1u64)).contains("WRONGTYPE")
+    assert err_of(run(mut db, "GET", 1u64)).contains("ERR")
+}
+
+test "lists: push pop range index len" {
+    let db: Db = Db.new()
+    assert int_of(run(mut db, "LPUSH l a b c", 1u64)) == 3i64
+    let items: Vec<Reply> = arr(run(mut db, "LRANGE l 0 -1", 1u64))
+    assert items.len() == 3u64
+    assert bulk_of(items[0].clone()) == "c"
+    assert bulk_of(items[1].clone()) == "b"
+    assert bulk_of(items[2].clone()) == "a"
+    assert int_of(run(mut db, "RPUSH l d e", 1u64)) == 5i64
+    assert int_of(run(mut db, "LLEN l", 1u64)) == 5i64
+    assert bulk_of(run(mut db, "LINDEX l 0", 1u64)) == "c"
+    assert bulk_of(run(mut db, "LINDEX l -1", 1u64)) == "e"
+    assert is_nil(run(mut db, "LINDEX l 99", 1u64))
+    assert bulk_of(run(mut db, "LPOP l", 1u64)) == "c"
+    assert bulk_of(run(mut db, "RPOP l", 1u64)) == "e"
+    assert simple_of(run(mut db, "TYPE l", 1u64)) == "list"
+    let two: Vec<Reply> = arr(run(mut db, "LPOP l 2", 1u64))
+    assert two.len() == 2u64
+    assert bulk_of(two[0].clone()) == "b"
+    assert bulk_of(two[1].clone()) == "a"
+    assert int_of(run(mut db, "LLEN l", 1u64)) == 1i64
+    assert bulk_of(run(mut db, "LPOP l", 1u64)) == "d"
+    assert int_of(run(mut db, "LLEN l", 1u64)) == 0i64
+    assert simple_of(run(mut db, "TYPE l", 1u64)) == "none"
+    // range edge cases
+    assert int_of(run(mut db, "RPUSH r a b c d e", 1u64)) == 5i64
+    let mid: Vec<Reply> = arr(run(mut db, "LRANGE r 1 3", 1u64))
+    assert mid.len() == 3u64
+    assert bulk_of(mid[0].clone()) == "b"
+    assert bulk_of(mid[2].clone()) == "d"
+    let neg: Vec<Reply> = arr(run(mut db, "LRANGE r -2 -1", 1u64))
+    assert neg.len() == 2u64
+    assert bulk_of(neg[0].clone()) == "d"
+    assert arr(run(mut db, "LRANGE r 10 20", 1u64)).len() == 0u64
+    assert arr(run(mut db, "LRANGE r 3 1", 1u64)).len() == 0u64
+    assert arr(run(mut db, "LRANGE missing 0 -1", 1u64)).len() == 0u64
+    assert is_nil(run(mut db, "LPOP missing", 1u64))
+    assert err_of(run(mut db, "LRANGE r 0", 1u64)).contains("wrong number")
+    // count 0 pops nothing
+    assert arr(run(mut db, "LPOP r 0", 1u64)).len() == 0u64
+    assert int_of(run(mut db, "LLEN r", 1u64)) == 5i64
+}
+
+test "hashes: hset hget hdel hgetall hkeys hvals hlen hexists" {
+    let db: Db = Db.new()
+    assert int_of(run(mut db, "HSET h f1 v1 f2 v2", 1u64)) == 2i64
+    assert int_of(run(mut db, "HSET h f1 changed f3 v3", 1u64)) == 1i64
+    assert bulk_of(run(mut db, "HGET h f1", 1u64)) == "changed"
+    assert is_nil(run(mut db, "HGET h nope", 1u64))
+    assert is_nil(run(mut db, "HGET missing f", 1u64))
+    assert int_of(run(mut db, "HLEN h", 1u64)) == 3i64
+    assert int_of(run(mut db, "HEXISTS h f2", 1u64)) == 1i64
+    assert int_of(run(mut db, "HEXISTS h zz", 1u64)) == 0i64
+    let all: Vec<Reply> = arr(run(mut db, "HGETALL h", 1u64))
+    assert all.len() == 6u64
+    assert bulk_of(all[0].clone()) == "f1"
+    assert bulk_of(all[1].clone()) == "changed"
+    assert bulk_of(all[4].clone()) == "f3"
+    let keys: Vec<Reply> = arr(run(mut db, "HKEYS h", 1u64))
+    assert keys.len() == 3u64
+    assert bulk_of(keys[0].clone()) == "f1"
+    let vals: Vec<Reply> = arr(run(mut db, "HVALS h", 1u64))
+    assert vals.len() == 3u64
+    assert bulk_of(vals[0].clone()) == "changed"
+    assert int_of(run(mut db, "HDEL h f2 zz", 1u64)) == 1i64
+    assert int_of(run(mut db, "HLEN h", 1u64)) == 2i64
+    assert simple_of(run(mut db, "TYPE h", 1u64)) == "hash"
+    // deleting the last fields removes the key
+    assert int_of(run(mut db, "HDEL h f1 f3", 1u64)) == 2i64
+    assert simple_of(run(mut db, "TYPE h", 1u64)) == "none"
+    assert err_of(run(mut db, "HSET h f1", 1u64)).contains("wrong number")
+    assert arr(run(mut db, "HGETALL missing", 1u64)).len() == 0u64
+    assert int_of(run(mut db, "HLEN missing", 1u64)) == 0i64
+}
+
+test "sets: sadd srem smembers sismember scard spop" {
+    let db: Db = Db.new()
+    assert int_of(run(mut db, "SADD s c a b a", 1u64)) == 3i64
+    assert int_of(run(mut db, "SADD s b d", 1u64)) == 1i64
+    assert int_of(run(mut db, "SCARD s", 1u64)) == 4i64
+    assert int_of(run(mut db, "SISMEMBER s a", 1u64)) == 1i64
+    assert int_of(run(mut db, "SISMEMBER s zz", 1u64)) == 0i64
+    let members: Vec<Reply> = arr(run(mut db, "SMEMBERS s", 1u64))
+    assert members.len() == 4u64
+    assert bulk_of(members[0].clone()) == "a"
+    assert bulk_of(members[3].clone()) == "d"
+    assert int_of(run(mut db, "SREM s a zz d", 1u64)) == 2i64
+    assert int_of(run(mut db, "SCARD s", 1u64)) == 2i64
+    assert simple_of(run(mut db, "TYPE s", 1u64)) == "set"
+    let popped: str = bulk_of(run(mut db, "SPOP s", 1u64))
+    assert popped == "b" || popped == "c"
+    let popped2: str = bulk_of(run(mut db, "SPOP s", 1u64))
+    assert popped2 == "b" || popped2 == "c"
+    assert popped != popped2
+    assert simple_of(run(mut db, "TYPE s", 1u64)) == "none"
+    assert is_nil(run(mut db, "SPOP s", 1u64))
+    assert arr(run(mut db, "SMEMBERS missing", 1u64)).len() == 0u64
+    assert int_of(run(mut db, "SCARD missing", 1u64)) == 0i64
+    assert int_of(run(mut db, "SISMEMBER missing x", 1u64)) == 0i64
+}
+
+test "zsets: zadd order zrange zscore zrem zcard" {
+    let db: Db = Db.new()
+    assert int_of(run(mut db, "ZADD z 3 c 1 a 2 b", 1u64)) == 3i64
+    assert int_of(run(mut db, "ZADD z 2 b 4 d", 1u64)) == 1i64
+    assert int_of(run(mut db, "ZCARD z", 1u64)) == 4i64
+    assert bulk_of(run(mut db, "ZSCORE z a", 1u64)) == "1"
+    assert bulk_of(run(mut db, "ZSCORE z b", 1u64)) == "2"
+    assert is_nil(run(mut db, "ZSCORE z zz", 1u64))
+    let asc: Vec<Reply> = arr(run(mut db, "ZRANGE z 0 -1", 1u64))
+    assert asc.len() == 4u64
+    assert bulk_of(asc[0].clone()) == "a"
+    assert bulk_of(asc[1].clone()) == "b"
+    assert bulk_of(asc[2].clone()) == "c"
+    assert bulk_of(asc[3].clone()) == "d"
+    let rev: Vec<Reply> = arr(run(mut db, "ZRANGE z 0 1 REV", 1u64))
+    assert rev.len() == 2u64
+    assert bulk_of(rev[0].clone()) == "d"
+    assert bulk_of(rev[1].clone()) == "c"
+    let with: Vec<Reply> = arr(run(mut db, "ZRANGE z 1 2 WITHSCORES", 1u64))
+    assert with.len() == 4u64
+    assert bulk_of(with[0].clone()) == "b"
+    assert bulk_of(with[1].clone()) == "2"
+    assert bulk_of(with[2].clone()) == "c"
+    assert bulk_of(with[3].clone()) == "3"
+    // equal scores order by member
+    assert int_of(run(mut db, "ZADD z 2 bb 2 aa", 1u64)) == 2i64
+    let tied: Vec<Reply> = arr(run(mut db, "ZRANGE z 1 3", 1u64))
+    assert bulk_of(tied[0].clone()) == "aa"
+    assert bulk_of(tied[1].clone()) == "b"
+    assert bulk_of(tied[2].clone()) == "bb"
+    // score update moves the member
+    assert int_of(run(mut db, "ZADD z 9 b", 1u64)) == 0i64
+    let after: Vec<Reply> = arr(run(mut db, "ZRANGE z 0 -1", 1u64))
+    assert bulk_of(after[5].clone()) == "b"
+    assert bulk_of(run(mut db, "ZSCORE z b", 1u64)) == "9"
+    assert int_of(run(mut db, "ZREM z a bb zz", 1u64)) == 2i64
+    assert int_of(run(mut db, "ZCARD z", 1u64)) == 4i64
+    assert simple_of(run(mut db, "TYPE z", 1u64)) == "zset"
+    assert err_of(run(mut db, "ZADD z abc m", 1u64)).contains("not a valid float")
+    assert err_of(run(mut db, "ZRANGE z 0 -1 BOGUS", 1u64)) == "ERR syntax error"
+    // fractional scores
+    assert int_of(run(mut db, "ZADD f 1.5 m", 1u64)) == 1i64
+    assert bulk_of(run(mut db, "ZSCORE f m", 1u64)) == "1.5"
+    assert arr(run(mut db, "ZRANGE missing 0 -1", 1u64)).len() == 0u64
+    assert int_of(run(mut db, "ZCARD missing", 1u64)) == 0i64
+    assert is_nil(run(mut db, "ZSCORE missing m", 1u64))
+}
+
+test "multi exec discard and errors inside transactions" {
+    let db: Db = Db.new()
+    assert err_of(run(mut db, "EXEC", 1u64)) == "ERR EXEC without MULTI"
+    assert err_of(run(mut db, "DISCARD", 1u64)) == "ERR DISCARD without MULTI"
+    assert is_ok(run(mut db, "MULTI", 1u64))
+    assert err_of(run(mut db, "MULTI", 1u64)) == "ERR MULTI calls can not be nested"
+    assert simple_of(run(mut db, "SET a 1", 1u64)) == "QUEUED"
+    assert simple_of(run(mut db, "INCR a", 1u64)) == "QUEUED"
+    assert simple_of(run(mut db, "GET a", 1u64)) == "QUEUED"  // not applied yet
+    let res: Vec<Reply> = arr(run(mut db, "EXEC", 1u64))
+    assert res.len() == 3u64
+    assert is_ok(res[0].clone())
+    assert int_of(res[1].clone()) == 2i64
+    assert bulk_of(res[2].clone()) == "2"
+    assert bulk_of(run(mut db, "GET a", 1u64)) == "2"
+    // DISCARD drops the queue
+    assert is_ok(run(mut db, "MULTI", 1u64))
+    assert simple_of(run(mut db, "SET b 9", 1u64)) == "QUEUED"
+    assert is_ok(run(mut db, "DISCARD", 1u64))
+    assert is_nil(run(mut db, "GET b", 1u64))
+    // runtime error mid-queue: later commands still run, error is in the array
+    assert is_ok(run(mut db, "SET str v", 1u64))
+    assert is_ok(run(mut db, "MULTI", 1u64))
+    assert simple_of(run(mut db, "INCR str", 1u64)) == "QUEUED"
+    assert simple_of(run(mut db, "SET after ok", 1u64)) == "QUEUED"
+    assert simple_of(run(mut db, "LPUSH list x", 1u64)) == "QUEUED"
+    let res2: Vec<Reply> = arr(run(mut db, "EXEC", 1u64))
+    assert res2.len() == 3u64
+    assert err_of(res2[0].clone()).contains("not an integer")
+    assert is_ok(res2[1].clone())
+    assert int_of(res2[2].clone()) == 1i64
+    assert bulk_of(run(mut db, "GET after", 1u64)) == "ok"
+    // queue-time error aborts EXEC
+    assert is_ok(run(mut db, "MULTI", 1u64))
+    assert simple_of(run(mut db, "SET q 1", 1u64)) == "QUEUED"
+    assert err_of(run(mut db, "NOSUCH a", 1u64)).contains("unknown command")
+    assert err_of(run(mut db, "GET", 1u64)).contains("wrong number")
+    assert err_of(run(mut db, "EXEC", 1u64)).contains("EXECABORT")
+    assert is_nil(run(mut db, "GET q", 1u64))
+    // EXEC records the executed commands for the AOF layer
+    assert is_ok(run(mut db, "MULTI", 1u64))
+    assert simple_of(run(mut db, "SET tx1 1", 1u64)) == "QUEUED"
+    assert simple_of(run(mut db, "SET tx2 2", 1u64)) == "QUEUED"
+    let res3: Vec<Reply> = arr(run(mut db, "EXEC", 1u64))
+    assert res3.len() == 2u64
+    let logged: Vec<Vec<Vec<u8>>> = take_last_tx(mut db)
+    assert logged.len() == 2u64
+    assert std.text.from_utf8_lossy(logged[0][1].view_of()) == "tx1"
+    assert take_last_tx(mut db).len() == 0u64
+}
+
+test "lru eviction under a memory budget" {
+    let db: Db = Db.new_with(250u64)
+    assert is_ok(run(mut db, "SET a 1", 1000u64))
+    assert is_ok(run(mut db, "SET b 2", 2000u64))
+    assert is_ok(run(mut db, "SET c 3", 3000u64))
+    assert int_of(run(mut db, "DBSIZE", 3000u64)) == 3i64
+    // touch a so b becomes the least recently used
+    assert bulk_of(run(mut db, "GET a", 4000u64)) == "1"
+    assert db.used_bytes <= 250u64
+    let before: u64 = db.evicted_keys
+    assert is_ok(run(mut db, "SET d 4", 5000u64))
+    assert db.evicted_keys > before
+    assert bulk_of(run(mut db, "GET a", 5000u64)) == "1"
+    assert is_nil(run(mut db, "GET b", 5000u64))
+    assert db.used_bytes <= db.maxmemory_bytes
+    // CONFIG SET maxmemory shrinks and evicts
+    let big: Db = Db.new_with(64u64 * 1024u64)
+    for i in 0..50u64 { let _ = run(mut db, "SET k${i} v${i}", 6000u64 + i) }
+    assert is_ok(run(mut db, "CONFIG SET maxmemory 200", 7000u64))
+    assert db.used_bytes <= 200u64
+    assert int_of(run(mut db, "DBSIZE", 7000u64)) < 50i64
+    // delivering the big db value so it is not unused
+    assert big.used_bytes == 0u64
+}
+
+test "info config and save" {
+    let db: Db = Db.new()
+    assert is_ok(run(mut db, "SET a 1", 1000u64))
+    assert bulk_of(run(mut db, "GET a", 1000u64)) == "1"
+    assert bulk_of(run(mut db, "GET missing", 1000u64)) == ""
+    let info: str = bulk_of(run(mut db, "INFO", 2000u64))
+    assert info.contains("# Server")
+    assert info.contains("bloodcache_version:0.2.0")
+    assert info.contains("used_memory:")
+    assert info.contains("keyspace_hits:1")
+    assert info.contains("keyspace_misses:1")
+    assert info.contains("total_commands_processed:")
+    assert info.contains("db0:keys=1,expires=0")
+    let mem: str = bulk_of(run(mut db, "INFO memory", 2000u64))
+    assert mem.contains("# Memory")
+    assert !mem.contains("# Stats")
+    let cfg: Vec<Reply> = arr(run(mut db, "CONFIG GET maxmemory", 2000u64))
+    assert cfg.len() == 2u64
+    assert bulk_of(cfg[0].clone()) == "maxmemory"
+    let mm: u64 = std.num.parse_u64(bulk_of(cfg[1].clone())) catch { _ => 0u64 }
+    assert mm == DEFAULT_MAXMEMORY
+    let policy: Vec<Reply> = arr(run(mut db, "CONFIG GET maxmemory-policy", 2000u64))
+    assert bulk_of(policy[1].clone()) == "allkeys-lru"
+    assert arr(run(mut db, "CONFIG GET nope", 2000u64)).len() == 0u64
+    assert is_ok(run(mut db, "SAVE", 2000u64))
+    assert simple_of(run(mut db, "BGREWRITEAOF", 2000u64)).starts_with("Background")
+    assert err_of(run(mut db, "CONFIG SET bogus 1", 2000u64)).contains("Unsupported")
+}
+
+test "pubsub: subscribe publish deliveries unsubscribe" {
+    let db: Db = Db.new()
+    let sub: Vec<Reply> = arr(exec_conn(mut db, args_of(["SUBSCRIBE", "news", "sport"]).view_of(), 1000u64, 7u64))
+    assert sub.len() == 2u64
+    let first: Vec<Reply> = arr(sub[0].clone())
+    assert bulk_of(first[0].clone()) == "subscribe"
+    assert bulk_of(first[1].clone()) == "news"
+    assert int_of(first[2].clone()) == 1i64
+    assert is_subscribed(db, 7u64)
+    assert sub_count(db, 7u64) == 2u64
+    assert int_of(exec_conn(mut db, args_of(["PUBLISH", "news", "hi"]).view_of(), 1000u64, 8u64)) == 1i64
+    assert int_of(exec(mut db, args_of(["PUBLISH", "other", "x"]).view_of(), 1000u64)) == 0i64
+    let out: Vec<Delivery> = take_deliveries(mut db)
+    assert out.len() == 1u64
+    assert out[0].conn == 7u64
+    let wire: str = std.text.from_utf8_lossy(out[0].payload.view_of())
+    assert wire == "*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nhi\r\n"
+    let unsub: Vec<Reply> = arr(exec_conn(mut db, args_of(["UNSUBSCRIBE"]).view_of(), 1000u64, 7u64))
+    assert unsub.len() == 2u64
+    assert !is_subscribed(db, 7u64)
+    assert int_of(exec(mut db, args_of(["PUBLISH", "news", "again"]).view_of(), 1000u64)) == 0i64
+    assert take_deliveries(mut db).len() == 0u64
+}

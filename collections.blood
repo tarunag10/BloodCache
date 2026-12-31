@@ -1,0 +1,568 @@
+namespace blood_cache
+
+// Collection command handlers: lists, hashes, sets and sorted sets. All are pure functions over
+// `Db`; `run_command` has already validated their arity.
+
+pub fn bs_bytes(xs: [Vec<u8>], key: [u8]) -> (u64, bool) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let ord = std.bytes.cmp(xs[mid].view_of(), key)
+        if ord == .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < xs.len() && std.bytes.cmp(xs[lo].view_of(), key) == .Equal { (lo, true) } else { (lo, false) }
+}
+
+pub fn bs_fields(xs: [Field], key: [u8]) -> (u64, bool) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let ord = std.bytes.cmp(xs[mid].f.view_of(), key)
+        if ord == .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < xs.len() && std.bytes.cmp(xs[lo].f.view_of(), key) == .Equal { (lo, true) } else { (lo, false) }
+}
+
+/// Orders sorted-set items by (score ascending, member ascending).
+pub fn z_cmp(a: ZItem, b: ZItem) -> std.Ordering {
+    if a.score < b.score { return .Less }
+    if a.score > b.score { return .Greater }
+    std.bytes.cmp(a.member.view_of(), b.member.view_of())
+}
+
+/// Position of (score, member) in a sorted-by-(score, member) vector. Returns (index, found).
+pub fn bs_zset(xs: [ZItem], score: f64, member: [u8]) -> (u64, bool) {
+    let probe: ZItem = ZItem { score: score, member: dup_bytes(member) }
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if z_cmp(xs[mid], probe) == .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < xs.len() && z_cmp(xs[lo], probe) == .Equal { (lo, true) } else { (lo, false) }
+}
+
+fn zfind_member(xs: [ZItem], member: [u8]) -> Option<u64> {
+    for i in 0..xs.len() {
+        if std.bytes.cmp(xs[i].member.view_of(), member) == .Equal { return .Some(i) }
+    }
+    .None
+}
+
+fn insert_at<T>(mut v: Vec<T>, idx: u64, move item: T) {
+    let _ = try { v.insert(idx, move item)? } catch { std.NotFound { .. } => () }
+}
+
+fn slice_index(i: i64, len: u64) -> Option<u64> {
+    if i < 0i64 {
+        let back: u64 = (0i64 - i).to_u64()
+        if back > len { .None } else { .Some(len - back) }
+    } else {
+        let u: u64 = i.to_u64()
+        if u >= len { .None } else { .Some(u) }
+    }
+}
+
+// ---------------------------------------------------------------- lists
+
+pub fn cmd_lpush(mut db: Db, args: [Vec<u8>], now: u64, rpush: bool) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let old: Option<Entry> = db.lookup(key, now)
+    let keep: u64 = match old { .Some(e) => e.expire_at_ms, .None => 0u64 }
+    let existing: Vec<Vec<u8>> = match old {
+        .None => Vec.new<Vec<u8>>(),
+        .Some(e) => match e.value {
+            Value.List(xs) => xs,
+            _ => return err_wrongtype(),
+        },
+    }
+    let extra: u64 = args.len() - 2u64
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(existing.len() + extra)
+    if rpush {
+        for x in existing { out.push(x.clone()) }
+        for i in 2..args.len() { out.push(arg_bytes(args, i)) }
+    } else {
+        let mut_i: u64 = args.len()
+        while mut_i > 2u64 {
+            mut_i -= 1u64
+            out.push(arg_bytes(args, mut_i))
+        }
+        for x in existing { out.push(x.clone()) }
+    }
+    let n: u64 = out.len()
+    db.store(key, move Value.List(out), keep, now)
+    Reply.Int(n.to_i64())
+}
+
+pub fn cmd_lpop(mut db: Db, args: [Vec<u8>], now: u64, rpop: bool) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let counted: bool = args.len() >= 3u64
+    let mut_count: u64 = 1u64
+    if counted {
+        let c: i64 = match aint(args, 2u64) { .Some(x) => x, .None => return err_not_int() }
+        if c < 0i64 { return Reply.Err("ERR value is out of range, must be positive") }
+        mut_count = c.to_u64()
+    }
+    let e: Entry = match db.lookup(key, now) { .Some(x) => x, .None => return Reply.Nil }
+    let keep: u64 = e.expire_at_ms
+    let items: Vec<Vec<u8>> = match e.value {
+        Value.List(xs) => xs,
+        _ => return err_wrongtype(),
+    }
+    let count: u64 = if mut_count > items.len() { items.len() } else { mut_count }
+    let popped: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+    let rest: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(items.len() - count)
+    if rpop {
+        let keep_n: u64 = items.len() - count
+        for i in 0..keep_n { rest.push(items[i].clone()) }
+        let j: u64 = items.len()
+        while j > keep_n {
+            j -= 1u64
+            popped.push(items[j].clone())
+        }
+    } else {
+        for i in 0..count { popped.push(items[i].clone()) }
+        for i in count..items.len() { rest.push(items[i].clone()) }
+    }
+    if rest.len() == 0u64 {
+        let _ = db.remove_key(key)
+    } else {
+        db.store(key, move Value.List(rest), keep, now)
+    }
+    if counted {
+        let out: Vec<Reply> = Vec.with_capacity<Reply>(popped.len())
+        for x in popped { out.push(Reply.Bulk(x.clone())) }
+        return Reply.Array(out)
+    }
+    if popped.len() == 0u64 { return Reply.Nil }
+    Reply.Bulk(popped[0].clone())
+}
+
+pub fn cmd_lrange(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let start: i64 = match aint(args, 2u64) { .Some(x) => x, .None => return err_not_int() }
+    let stop: i64 = match aint(args, 3u64) { .Some(x) => x, .None => return err_not_int() }
+    let items: Vec<Vec<u8>> = match db.lookup(key, now) {
+        .None => return Reply.Array(Vec.new<Reply>()),
+        .Some(e) => match e.value {
+            Value.List(xs) => xs,
+            _ => return err_wrongtype(),
+        },
+    }
+    let n: u64 = items.len()
+    if n == 0u64 { return Reply.Array(Vec.new<Reply>()) }
+    let a: u64 = if start < 0i64 {
+        let back: u64 = (0i64 - start).to_u64()
+        if back > n { 0u64 } else { n - back }
+    } else { start.to_u64() }
+    let b: u64 = if stop < 0i64 {
+        let back: u64 = (0i64 - stop).to_u64()
+        if back > n { return Reply.Array(Vec.new<Reply>()) } else { n - back }
+    } else {
+        let s: u64 = stop.to_u64()
+        if s >= n { n - 1u64 } else { s }
+    }
+    if a > b || a >= n { return Reply.Array(Vec.new<Reply>()) }
+    let out: Vec<Reply> = Vec.with_capacity<Reply>(b - a + 1u64)
+    for i in a..b + 1u64 { out.push(Reply.Bulk(items[i].clone())) }
+    Reply.Array(out)
+}
+
+pub fn cmd_llen(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    match db.lookup(key, now) {
+        .None => Reply.Int(0i64),
+        .Some(e) => match e.value {
+            Value.List(xs) => Reply.Int(xs.len().to_i64()),
+            _ => err_wrongtype(),
+        }
+    }
+}
+
+pub fn cmd_lindex(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let idx: i64 = match aint(args, 2u64) { .Some(x) => x, .None => return err_not_int() }
+    match db.lookup(key, now) {
+        .None => Reply.Nil,
+        .Some(e) => match e.value {
+            Value.List(xs) => match slice_index(idx, xs.len()) {
+                .Some(i) => Reply.Bulk(xs[i].clone()),
+                .None => Reply.Nil,
+            },
+            _ => err_wrongtype(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- hashes
+
+pub fn cmd_hset(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    if (args.len() - 2u64) % 2u64 != 0u64 { return err_arity("HSET") }
+    let old: Option<Entry> = db.lookup(key, now)
+    let keep: u64 = match old { .Some(e) => e.expire_at_ms, .None => 0u64 }
+    let fields: Vec<Field> = match old {
+        .None => Vec.new<Field>(),
+        .Some(e) => match e.value {
+            Value.Hash(fs) => fs,
+            _ => return err_wrongtype(),
+        },
+    }
+    let added: i64 = 0i64
+    let i: u64 = 2u64
+    while i + 1u64 < args.len() {
+        let f: Vec<u8> = arg_bytes(args, i)
+        let v: Vec<u8> = arg_bytes(args, i + 1u64)
+        let (at, found) = bs_fields(fields.view_of(), f.view_of())
+        if found {
+            let _ = fields.try_remove(at)
+            insert_at<Field>(mut fields, at, Field { f: f, v: v })
+        } else {
+            insert_at<Field>(mut fields, at, Field { f: f, v: v })
+            added += 1i64
+        }
+        i += 2u64
+    }
+    db.store(key, move Value.Hash(fields), keep, now)
+    Reply.Int(added)
+}
+
+pub fn cmd_hget(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let f: Vec<u8> = arg_bytes(args, 2u64)
+    match db.lookup(key, now) {
+        .None => Reply.Nil,
+        .Some(e) => match e.value {
+            Value.Hash(fs) => {
+                let (at, found) = bs_fields(fs.view_of(), f.view_of())
+                if found { Reply.Bulk(fs[at].v.clone()) } else { Reply.Nil }
+            }
+            _ => err_wrongtype(),
+        }
+    }
+}
+
+pub fn cmd_hdel(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let old: Option<Entry> = db.lookup(key, now)
+    let e: Entry = match old { .Some(x) => x, .None => return Reply.Int(0i64) }
+    let keep: u64 = e.expire_at_ms
+    let fields: Vec<Field> = match e.value {
+        Value.Hash(fs) => fs,
+        _ => return err_wrongtype(),
+    }
+    let removed: i64 = 0i64
+    for i in 2..args.len() {
+        let f: Vec<u8> = arg_bytes(args, i)
+        let (_, found) = bs_fields(fields.view_of(), f.view_of())
+        if found {
+            let (at, _) = bs_fields(fields.view_of(), f.view_of())
+            let _ = fields.try_remove(at)
+            removed += 1i64
+        }
+    }
+    if fields.len() == 0u64 {
+        let _ = db.remove_key(key)
+    } else {
+        db.store(key, move Value.Hash(fields), keep, now)
+    }
+    Reply.Int(removed)
+}
+
+/// mode 0 = field/value pairs (HGETALL), 1 = fields (HKEYS), 2 = values (HVALS).
+pub fn cmd_hgetall(mut db: Db, args: [Vec<u8>], now: u64, mode: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    match db.lookup(key, now) {
+        .None => Reply.Array(Vec.new<Reply>()),
+        .Some(e) => match e.value {
+            Value.Hash(fs) => {
+                let cap: u64 = if mode == 0u64 { fs.len() * 2u64 } else { fs.len() }
+                let out: Vec<Reply> = Vec.with_capacity<Reply>(cap)
+                for f in fs {
+                    if mode != 2u64 { out.push(Reply.Bulk(f.f.clone())) }
+                    if mode != 1u64 { out.push(Reply.Bulk(f.v.clone())) }
+                }
+                Reply.Array(out)
+            }
+            _ => err_wrongtype(),
+        }
+    }
+}
+
+pub fn cmd_hlen(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    match db.lookup(key, now) {
+        .None => Reply.Int(0i64),
+        .Some(e) => match e.value {
+            Value.Hash(fs) => Reply.Int(fs.len().to_i64()),
+            _ => err_wrongtype(),
+        }
+    }
+}
+
+pub fn cmd_hexists(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let f: Vec<u8> = arg_bytes(args, 2u64)
+    match db.lookup(key, now) {
+        .None => Reply.Int(0i64),
+        .Some(e) => match e.value {
+            Value.Hash(fs) => {
+                let (_, found) = bs_fields(fs.view_of(), f.view_of())
+                if found { Reply.Int(1i64) } else { Reply.Int(0i64) }
+            }
+            _ => err_wrongtype(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- sets
+
+pub fn cmd_sadd(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let old: Option<Entry> = db.lookup(key, now)
+    let keep: u64 = match old { .Some(e) => e.expire_at_ms, .None => 0u64 }
+    let members: Vec<Vec<u8>> = match old {
+        .None => Vec.new<Vec<u8>>(),
+        .Some(e) => match e.value {
+            Value.Set(xs) => xs,
+            _ => return err_wrongtype(),
+        },
+    }
+    let added: i64 = 0i64
+    for i in 2..args.len() {
+        let m: Vec<u8> = arg_bytes(args, i)
+        let (at, found) = bs_bytes(members.view_of(), m.view_of())
+        if !found {
+            insert_at<Vec<u8>>(mut members, at, m)
+            added += 1i64
+        }
+    }
+    db.store(key, move Value.Set(members), keep, now)
+    Reply.Int(added)
+}
+
+pub fn cmd_srem(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let e: Entry = match db.lookup(key, now) { .Some(x) => x, .None => return Reply.Int(0i64) }
+    let keep: u64 = e.expire_at_ms
+    let members: Vec<Vec<u8>> = match e.value {
+        Value.Set(xs) => xs,
+        _ => return err_wrongtype(),
+    }
+    let removed: i64 = 0i64
+    for i in 2..args.len() {
+        let m: Vec<u8> = arg_bytes(args, i)
+        let (at, found) = bs_bytes(members.view_of(), m.view_of())
+        if found {
+            let _ = members.try_remove(at)
+            removed += 1i64
+        }
+    }
+    if members.len() == 0u64 {
+        let _ = db.remove_key(key)
+    } else {
+        db.store(key, move Value.Set(members), keep, now)
+    }
+    Reply.Int(removed)
+}
+
+pub fn cmd_smembers(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    match db.lookup(key, now) {
+        .None => Reply.Array(Vec.new<Reply>()),
+        .Some(e) => match e.value {
+            Value.Set(xs) => {
+                let out: Vec<Reply> = Vec.with_capacity<Reply>(xs.len())
+                for m in xs { out.push(Reply.Bulk(m.clone())) }
+                Reply.Array(out)
+            }
+            _ => err_wrongtype(),
+        }
+    }
+}
+
+pub fn cmd_sismember(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let m: Vec<u8> = arg_bytes(args, 2u64)
+    match db.lookup(key, now) {
+        .None => Reply.Int(0i64),
+        .Some(e) => match e.value {
+            Value.Set(xs) => {
+                let (_, found) = bs_bytes(xs.view_of(), m.view_of())
+                if found { Reply.Int(1i64) } else { Reply.Int(0i64) }
+            }
+            _ => err_wrongtype(),
+        }
+    }
+}
+
+pub fn cmd_scard(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    match db.lookup(key, now) {
+        .None => Reply.Int(0i64),
+        .Some(e) => match e.value {
+            Value.Set(xs) => Reply.Int(xs.len().to_i64()),
+            _ => err_wrongtype(),
+        }
+    }
+}
+
+/// SPOP removes one member chosen by a multiplicative hash of the LRU tick (deterministic given
+/// the clock, varying across calls). The AOF layer logs the result as SREM so replay is exact.
+pub fn cmd_spop(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let e: Entry = match db.lookup(key, now) { .Some(x) => x, .None => return Reply.Nil }
+    let keep: u64 = e.expire_at_ms
+    let members: Vec<Vec<u8>> = match e.value {
+        Value.Set(xs) => xs,
+        _ => return err_wrongtype(),
+    }
+    if members.len() == 0u64 { return Reply.Nil }
+    let tick: u64 = db.tick(now)
+    let idx: u64 = ((tick.wrapping_mul(2654435761u64)) >> 8u64) % members.len()
+    let picked: Vec<u8> = members[idx].clone()
+    let _ = members.try_remove(idx)
+    if members.len() == 0u64 {
+        let _ = db.remove_key(key)
+    } else {
+        db.store(key, move Value.Set(members), keep, now)
+    }
+    Reply.Bulk(picked)
+}
+
+// ---------------------------------------------------------------- sorted sets
+
+pub fn cmd_zadd(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    if (args.len() - 2u64) % 2u64 != 0u64 { return err_arity("ZADD") }
+    let old: Option<Entry> = db.lookup(key, now)
+    let keep: u64 = match old { .Some(e) => e.expire_at_ms, .None => 0u64 }
+    let items: Vec<ZItem> = match old {
+        .None => Vec.new<ZItem>(),
+        .Some(e) => match e.value {
+            Value.ZSet(xs) => xs,
+            _ => return err_wrongtype(),
+        },
+    }
+    let added: i64 = 0i64
+    let i: u64 = 2u64
+    while i + 1u64 < args.len() {
+        let score: f64 = match afloat(args, i) { .Some(s) => s, .None => return Reply.Err("ERR value is not a valid float") }
+        let m: Vec<u8> = arg_bytes(args, i + 1u64)
+        match zfind_member(items.view_of(), m.view_of()) {
+            .Some(at) => {
+                let _ = items.try_remove(at)
+                let (pos, _) = bs_zset(items.view_of(), score, m.view_of())
+                insert_at<ZItem>(mut items, pos, ZItem { score: score, member: m })
+            }
+            .None => {
+                let (pos, _) = bs_zset(items.view_of(), score, m.view_of())
+                insert_at<ZItem>(mut items, pos, ZItem { score: score, member: m })
+                added += 1i64
+            }
+        }
+        i += 2u64
+    }
+    db.store(key, move Value.ZSet(items), keep, now)
+    Reply.Int(added)
+}
+
+pub fn cmd_zscore(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let m: Vec<u8> = arg_bytes(args, 2u64)
+    match db.lookup(key, now) {
+        .None => Reply.Nil,
+        .Some(e) => match e.value {
+            Value.ZSet(xs) => match zfind_member(xs.view_of(), m.view_of()) {
+                .Some(at) => Reply.Bulk(std.bytes.of_str(fmt_f64(xs[at].score))),
+                .None => Reply.Nil,
+            }
+            _ => err_wrongtype(),
+        }
+    }
+}
+
+pub fn cmd_zrange(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let start: i64 = match aint(args, 2u64) { .Some(x) => x, .None => return err_not_int() }
+    let stop: i64 = match aint(args, 3u64) { .Some(x) => x, .None => return err_not_int() }
+    let mut_rev: bool = false
+    let mut_with: bool = false
+    for i in 4..args.len() {
+        let opt: str = aupper(args, i)
+        if opt == "REV" { mut_rev = true }
+        else if opt == "WITHSCORES" { mut_with = true }
+        else { return err_syntax() }
+    }
+    let items: Vec<ZItem> = match db.lookup(key, now) {
+        .None => return Reply.Array(Vec.new<Reply>()),
+        .Some(e) => match e.value {
+            Value.ZSet(xs) => xs,
+            _ => return err_wrongtype(),
+        },
+    }
+    let n: u64 = items.len()
+    if n == 0u64 { return Reply.Array(Vec.new<Reply>()) }
+    let a: u64 = if start < 0i64 {
+        let back: u64 = (0i64 - start).to_u64()
+        if back > n { 0u64 } else { n - back }
+    } else { start.to_u64() }
+    let b: u64 = if stop < 0i64 {
+        let back: u64 = (0i64 - stop).to_u64()
+        if back > n { return Reply.Array(Vec.new<Reply>()) } else { n - back }
+    } else {
+        let s: u64 = stop.to_u64()
+        if s >= n { n - 1u64 } else { s }
+    }
+    if a > b || a >= n { return Reply.Array(Vec.new<Reply>()) }
+    let span: u64 = b - a + 1u64
+    let cap: u64 = if mut_with { span * 2u64 } else { span }
+    let out: Vec<Reply> = Vec.with_capacity<Reply>(cap)
+    for i in a..b + 1u64 {
+        let at: u64 = if mut_rev { n - 1u64 - i } else { i }
+        let it: ZItem = items[at]
+        out.push(Reply.Bulk(it.member.clone()))
+        if mut_with { out.push(Reply.Bulk(std.bytes.of_str(fmt_f64(it.score)))) }
+    }
+    Reply.Array(out)
+}
+
+pub fn cmd_zrem(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    let e: Entry = match db.lookup(key, now) { .Some(x) => x, .None => return Reply.Int(0i64) }
+    let keep: u64 = e.expire_at_ms
+    let items: Vec<ZItem> = match e.value {
+        Value.ZSet(xs) => xs,
+        _ => return err_wrongtype(),
+    }
+    let removed: i64 = 0i64
+    for i in 2..args.len() {
+        let m: Vec<u8> = arg_bytes(args, i)
+        match zfind_member(items.view_of(), m.view_of()) {
+            .Some(at) => {
+                let _ = items.try_remove(at)
+                removed += 1i64
+            }
+            .None => ()
+        }
+    }
+    if items.len() == 0u64 {
+        let _ = db.remove_key(key)
+    } else {
+        db.store(key, move Value.ZSet(items), keep, now)
+    }
+    Reply.Int(removed)
+}
+
+pub fn cmd_zcard(mut db: Db, args: [Vec<u8>], now: u64) -> Reply {
+    let key: str = match astr(args, 1u64) { .Some(k) => k, .None => return invalid_key() }
+    match db.lookup(key, now) {
+        .None => Reply.Int(0i64),
+        .Some(e) => match e.value {
+            Value.ZSet(xs) => Reply.Int(xs.len().to_i64()),
+            _ => err_wrongtype(),
+        }
+    }
+}

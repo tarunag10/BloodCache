@@ -1,2 +1,6 @@
 .blood/
 *.tmp
+app
+bench/__pycache__/
+bench/aof/
+data/

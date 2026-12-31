@@ -1,0 +1,427 @@
+namespace blood_cache
+
+/// Value kinds. Every variant is kept in its natural query order:
+/// `Hash` sorted by field bytes, `Set` sorted unique members, `ZSet` sorted by (score, member).
+pub enum Value {
+    Str(Vec<u8>),
+    List(Vec<Vec<u8>>),
+    Hash(Vec<Field>),
+    Set(Vec<Vec<u8>>),
+    ZSet(Vec<ZItem>),
+}
+
+/// One hash field/value pair (fields sorted ascending, unique).
+pub struct Field {
+    pub f: Vec<u8>,
+    pub v: Vec<u8>,
+}
+
+/// One sorted-set member; the set is sorted by `score` then `member`.
+pub struct ZItem {
+    pub score: f64,
+    pub member: Vec<u8>,
+}
+
+/// One key's stored state. `expire_at_ms == 0` means "no expiry".
+pub struct Entry {
+    pub value: Value,
+    pub expire_at_ms: u64,
+    pub last_used_ms: u64,
+}
+
+/// A pub/sub message queued for one connection by PUBLISH.
+pub struct Delivery {
+    pub conn: u64,
+    pub payload: Vec<u8>,
+}
+
+/// Per-connection transaction state for MULTI/EXEC.
+pub struct Tx {
+    pub queued: Vec<Vec<Vec<u8>>>,
+    pub abort: bool,
+}
+
+pub const DEFAULT_MAXMEMORY: u64 = 64u64 * 1024u64 * 1024u64
+/// Fixed per-entry accounting overhead (map slot, struct, expiry/LRU words).
+pub const ENTRY_OVERHEAD: u64 = 64u64
+
+/// The whole keyspace plus server-side counters. Pure data: no effects, no sockets, no files.
+pub struct Db {
+    map: std.Map<str, Entry>,
+    pub maxmemory_bytes: u64,
+    pub used_bytes: u64,
+    pub lru_clock: u64,
+    pub evicted_keys: u64,
+    pub expired_keys: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub commands_processed: u64,
+    pub dirty: u64,
+    pub cmd_counts: std.Map<str, u64>,
+    pub txns: std.Map<u64, Tx>,
+    pub channels: std.Map<str, Vec<u64>>,
+    pub conn_subs: std.Map<u64, Vec<str>>,
+    pub deliveries: Vec<Delivery>,
+    pub last_tx: Vec<Vec<Vec<u8>>>,
+    pub start_ms: u64,
+    pub appendfsync: str,
+    pub aof_enabled: bool,
+}
+
+pub fn Db.new() -> Db {
+    Db.new_with(DEFAULT_MAXMEMORY)
+}
+
+pub fn Db.new_with(maxmemory_bytes: u64) -> Db {
+    Db {
+        map: std.Map.new<str, Entry>(),
+        maxmemory_bytes: maxmemory_bytes,
+        used_bytes: 0u64,
+        lru_clock: 0u64,
+        evicted_keys: 0u64,
+        expired_keys: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        commands_processed: 0u64,
+        dirty: 0u64,
+        cmd_counts: std.Map.new<str, u64>(),
+        txns: std.Map.new<u64, Tx>(),
+        channels: std.Map.new<str, Vec<u64>>(),
+        conn_subs: std.Map.new<u64, Vec<str>>(),
+        deliveries: Vec.new<Delivery>(),
+        last_tx: Vec.new<Vec<Vec<u8>>>(),
+        start_ms: 0u64,
+        appendfsync: "everysec".clone(),
+        aof_enabled: true,
+    }
+}
+
+pub fn Db.len(db: Db) -> u64 {
+    db.map.len()
+}
+
+/// The Redis type name of a value ("string" | "list" | "hash" | "set" | "zset").
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        Value.Str(_) => "string",
+        Value.List(_) => "list",
+        Value.Hash(_) => "hash",
+        Value.Set(_) => "set",
+        Value.ZSet(_) => "zset",
+    }
+}
+
+/// Approximate heap bytes of a value, used for the memory budget and INFO.
+pub fn value_bytes(v: Value) -> u64 {
+    match v {
+        Value.Str(bytes) => 16u64 + bytes.len(),
+        Value.List(items) => {
+            let total: u64 = 24u64
+            for it in items { total += 16u64 + it.len() }
+            total
+        }
+        Value.Hash(fields) => {
+            let total: u64 = 24u64
+            for fd in fields { total += 32u64 + fd.f.len() + fd.v.len() }
+            total
+        }
+        Value.Set(members) => {
+            let total: u64 = 24u64
+            for m in members { total += 16u64 + m.len() }
+            total
+        }
+        Value.ZSet(items) => {
+            let total: u64 = 24u64
+            for z in items { total += 24u64 + z.member.len() }
+            total
+        }
+    }
+}
+
+pub fn entry_bytes(key: str, e: Entry) -> u64 {
+    key.len() + ENTRY_OVERHEAD + value_bytes(e.value)
+}
+
+/// Next strictly increasing LRU tick. The clock never goes backwards, even if `now_ms` does.
+pub fn Db.tick(mut db: Db, now_ms: u64) -> u64 {
+    if db.lru_clock < now_ms { db.lru_clock = now_ms }
+    db.lru_clock += 1u64
+    db.lru_clock
+}
+
+pub fn Db.memory_used(db: Db) -> u64 {
+    db.used_bytes
+}
+
+priv fn is_expired(e: Entry, now_ms: u64) -> bool {
+    e.expire_at_ms != 0u64 && e.expire_at_ms <= now_ms
+}
+
+/// Looks up `key`, dropping it first if it is past its expiry (lazy expiry).
+pub fn Db.lookup(mut db: Db, key: str, now_ms: u64) -> Option<Entry> {
+    let e: Entry = match db.map.lookup_str<Entry>(key) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if is_expired(e, now_ms) {
+        db.expired_keys += 1u64
+        db.drop_key(key, e)
+        return .None
+    }
+    db.touch(key, now_ms)
+    .Some(e)
+}
+
+/// Removes `key` (assumed present) and updates the byte counter.
+pub fn Db.drop_key(mut db: Db, key: str, e: Entry) {
+    let _ = db.map.remove(key.clone())
+    let sz: u64 = entry_bytes(key, e)
+    db.used_bytes = if db.used_bytes >= sz { db.used_bytes - sz } else { 0u64 }
+}
+
+pub fn Db.remove_key(mut db: Db, key: str) -> bool {
+    match db.map.lookup_str<Entry>(key) {
+        .Some(e) => {
+            db.drop_key(key, e)
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Stores `value` at `key`. `expire_at_ms == 0` clears any TTL; pass the old entry's expiry to
+/// preserve it (RENAME, INCR, APPEND, HSET ... all keep TTL).
+pub fn Db.store(mut db: Db, key: str, move value: Value, expire_at_ms: u64, now_ms: u64) {
+    let old: u64 = match db.map.lookup_str<Entry>(key) {
+        .Some(e) => entry_bytes(key, e),
+        .None => 0u64,
+    }
+    let tick: u64 = db.tick(now_ms)
+    let e: Entry = Entry { value: move value, expire_at_ms: expire_at_ms, last_used_ms: tick }
+    let new_sz: u64 = entry_bytes(key, e)
+    db.used_bytes = db.used_bytes - old + new_sz
+    let _ = db.map.put(key.clone(), e)
+}
+
+/// Marks `key` as most recently used (no value change).
+pub fn Db.touch(mut db: Db, key: str, now_ms: u64) {
+    let tick: u64 = db.tick(now_ms)
+    match db.map.index_of_str_opt(key) {
+        .Some(i) => db.map.with_value_mut(i, { mut e => e.last_used_ms = tick }),
+        .None => ()
+    }
+}
+
+pub fn Db.set_expire(mut db: Db, key: str, at_ms: u64, now_ms: u64) -> bool {
+    let e: Entry = match db.map.lookup_str<Entry>(key) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if is_expired(e, now_ms) {
+        db.expired_keys += 1u64
+        db.drop_key(key, e)
+        return false
+    }
+    let tick: u64 = db.tick(now_ms)
+    match db.map.index_of_str_opt(key) {
+        .Some(i) => db.map.with_value_mut(i, { mut x =>
+            x.expire_at_ms = at_ms
+            x.last_used_ms = tick
+        }),
+        .None => ()
+    }
+    true
+}
+
+/// Removes every key whose expiry is due. The server calls this on its tick; also exercises
+/// active expiry in tests.
+pub fn expire_due(mut db: Db, now_ms: u64) -> Vec<str> {
+    let due: Vec<str> = Vec.new<str>()
+    let ks: [str] = db.map.keys_view()
+    let vs: [Entry] = db.map.values_view()
+    for i in 0..vs.len() {
+        if vs[i].expire_at_ms != 0u64 && vs[i].expire_at_ms <= now_ms {
+            due.push(ks[i].clone())
+        }
+    }
+    for d in due {
+        if db.remove_key(d) {
+            db.expired_keys += 1u64
+        }
+    }
+    due
+}
+
+/// Evicts least-recently-used keys until the memory estimate is back under `maxmemory_bytes`
+/// (allkeys-LRU). Ties on `last_used_ms` break by scan order; ticks are unique, so no ties
+/// exist between entries touched through `Db.tick`.
+pub fn evict_if_needed(mut db: Db, now_ms: u64) -> u64 {
+    let _ = now_ms
+    let freed: u64 = 0u64
+    while db.used_bytes > db.maxmemory_bytes && db.map.len() > 0u64 {
+        let vs: [Entry] = db.map.values_view()
+        let ks: [str] = db.map.keys_view()
+        let mut_i: u64 = 1u64
+        let victim: u64 = 0u64
+        let best: u64 = vs[0].last_used_ms
+        while mut_i < vs.len() {
+            let lu: u64 = vs[mut_i].last_used_ms
+            if lu < best {
+                best = lu
+                victim = mut_i
+            }
+            mut_i += 1u64
+        }
+        let k: str = ks[victim].clone()
+        let before: u64 = db.used_bytes
+        let _ = db.remove_key(k)
+        db.evicted_keys += 1u64
+        freed += before - db.used_bytes
+    }
+    freed
+}
+
+/// Every live key matching a glob pattern, sorted ascending.
+pub fn keys_matching(db: Db, pattern: str, now_ms: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let ks: [str] = db.map.keys_view()
+    let vs: [Entry] = db.map.values_view()
+    let pat: [u8] = pattern
+    for i in 0..ks.len() {
+        if is_expired(vs[i], now_ms) { continue }
+        let kb: [u8] = ks[i]
+        if glob_match(pat, kb) { out.push(ks[i].clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// All live keys, sorted ascending (the SCAN cursor indexes this list).
+pub fn all_keys_sorted(db: Db, now_ms: u64) -> Vec<str> {
+    keys_matching(db, "*", now_ms)
+}
+
+/// Redis-style INFO bulk text, optionally limited to one section (`server`, `clients`, `memory`,
+/// `stats`, `persistence`, `keyspace`; empty / `all` / `everything` / `default` returns all).
+pub fn info_text(db: Db, now_ms: u64, section: str) -> str {
+    let want: str = std.text.ascii_lower_str(section.trim())
+    let all: bool = want.len() == 0u64 || want == "all" || want == "everything" || want == "default"
+    let b: std.text.Builder = std.text.Builder.with_capacity(512u64)
+    if all || want == "server" {
+        let up: u64 = if now_ms > db.start_ms { (now_ms - db.start_ms) / 1000u64 } else { 0u64 }
+        b.push_str("# Server\nbloodcache_version:0.2.0\nserver:bloodcache\nuptime_in_seconds:${up}\n")
+    }
+    if all || want == "clients" {
+        b.push_str("# Clients\nconnected_clients:1\n")
+    }
+    if all || want == "memory" {
+        let used: u64 = db.used_bytes
+        let peak: u64 = db.maxmemory_bytes
+        b.push_str("# Memory\nused_memory:${used}\nused_memory_human:${human_bytes(used)}\nmaxmemory:${peak}\nmaxmemory_human:${human_bytes(peak)}\nmaxmemory_policy:allkeys-lru\n")
+    }
+    if all || want == "stats" {
+        b.push_str("# Stats\ntotal_commands_processed:${db.commands_processed}\nkeyspace_hits:${db.hits}\nkeyspace_misses:${db.misses}\nexpired_keys:${db.expired_keys}\nevicted_keys:${db.evicted_keys}\n")
+    }
+    if all || want == "persistence" {
+        let aof: u64 = if db.aof_enabled { 1u64 } else { 0u64 }
+        b.push_str("# Persistence\naof_enabled:${aof}\nappendfsync:${db.appendfsync}\n")
+    }
+    if all || want == "keyspace" {
+        let expires: u64 = 0u64
+        let vs: [Entry] = db.map.values_view()
+        for i in 0..vs.len() {
+            if vs[i].expire_at_ms != 0u64 && vs[i].expire_at_ms > now_ms { expires += 1u64 }
+        }
+        b.push_str("# Keyspace\ndb0:keys=${db.map.len()},expires=${expires},avg_ttl=0\n")
+    }
+    b.finish()
+}
+
+pub fn human_bytes(n: u64) -> str {
+    if n >= 1024u64 * 1024u64 * 1024u64 { "${n / (1024u64 * 1024u64 * 1024u64)}.00G" }
+    else if n >= 1024u64 * 1024u64 { "${n / (1024u64 * 1024u64)}.00M" }
+    else if n >= 1024u64 { "${n / 1024u64}.00K" }
+    else { "${n}.00B" }
+}
+
+pub fn Db.record_command(mut db: Db, name: str) {
+    match db.cmd_counts.lookup_str<u64>(name) {
+        .Some(n) => {
+            let _ = db.cmd_counts.put(name.clone(), n + 1u64)
+        }
+        .None => {
+            let _ = db.cmd_counts.put(name.clone(), 1u64)
+        }
+    }
+}
+
+pub fn Db.cmd_count(db: Db, name: str) -> u64 {
+    db.cmd_counts.lookup_str<u64>(name) ?? 0u64
+}
+
+/// Drains queued pub/sub deliveries (the server pushes them to the subscriber connections).
+pub fn take_deliveries(mut db: Db) -> Vec<Delivery> {
+    let out: Vec<Delivery> = std.mem.replace<Vec<Delivery>>(mut db.deliveries, Vec.new<Delivery>())
+    out
+}
+
+pub fn is_subscribed(db: Db, conn: u64) -> bool {
+    match db.conn_subs.lookup<u64, Vec<str>>(conn) {
+        .Some(list) => list.len() > 0u64,
+        .None => false,
+    }
+}
+
+pub fn sub_count(db: Db, conn: u64) -> u64 {
+    match db.conn_subs.lookup<u64, Vec<str>>(conn) {
+        .Some(list) => list.len(),
+        .None => 0u64,
+    }
+}
+
+/// Adds `conn` to `channel` (idempotent). Returns the connection's total subscription count.
+pub fn sub_add(mut db: Db, conn: u64, channel: str) -> u64 {
+    let mut_list: Vec<str> = db.conn_subs.lookup<u64, Vec<str>>(conn) ?? Vec.new<str>()
+    let mut_found: bool = false
+    for c in mut_list {
+        if std.text.cmp(c, channel) == .Equal { mut_found = true }
+    }
+    if !mut_found {
+        mut_list.push(channel.clone())
+        let mut_conns: Vec<u64> = db.channels.lookup_str<Vec<u64>>(channel) ?? Vec.new<u64>()
+        let mut_has: bool = false
+        for x in mut_conns { if x == conn { mut_has = true } }
+        if !mut_has { mut_conns.push(conn) }
+        let _ = db.channels.put(channel.clone(), mut_conns)
+    }
+    let _ = db.conn_subs.put(conn, mut_list.clone())
+    mut_list.len()
+}
+
+/// Removes `conn` from `channel` (if subscribed). Returns the remaining subscription count.
+pub fn sub_remove(mut db: Db, conn: u64, channel: str) -> u64 {
+    let mut_list: Vec<str> = db.conn_subs.lookup<u64, Vec<str>>(conn) ?? Vec.new<str>()
+    let kept: Vec<str> = Vec.new<str>()
+    for c in mut_list {
+        if std.text.cmp(c, channel) != .Equal { kept.push(c.clone()) }
+    }
+    let remaining: u64 = kept.len()
+    if remaining == 0u64 {
+        let _ = db.conn_subs.remove(conn)
+    } else {
+        let _ = db.conn_subs.put(conn, kept.clone())
+    }
+    let conns: Vec<u64> = db.channels.lookup_str<Vec<u64>>(channel) ?? Vec.new<u64>()
+    let keptc: Vec<u64> = Vec.new<u64>()
+    for x in conns { if x != conn { keptc.push(x) } }
+    if keptc.len() == 0u64 {
+        let _ = db.channels.remove(channel.clone())
+    } else {
+        let _ = db.channels.put(channel.clone(), keptc)
+    }
+    remaining
+}
+
+pub fn conn_channels(db: Db, conn: u64) -> Vec<str> {
+    db.conn_subs.lookup<u64, Vec<str>>(conn) ?? Vec.new<str>()
+}
