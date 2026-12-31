@@ -79,17 +79,19 @@ pub fn cmd_lpush(mut db: Db, args: [Vec<u8>], now: u64, rpush: bool) -> Reply {
         },
     }
     let extra: u64 = args.len() - 2u64
-    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(existing.len() + extra)
-    if rpush {
-        for x in existing { out.push(x.clone()) }
-        for i in 2..args.len() { out.push(arg_bytes(args, i)) }
+    let out: Vec<Vec<u8>> = if rpush {
+        // append in place: the looked-up list is already an owned copy
+        for i in 2..args.len() { existing.push(arg_bytes(args, i)) }
+        existing
     } else {
+        let built: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(existing.len() + extra)
         let mut_i: u64 = args.len()
         while mut_i > 2u64 {
             mut_i -= 1u64
-            out.push(arg_bytes(args, mut_i))
+            built.push(arg_bytes(args, mut_i))
         }
-        for x in existing { out.push(x.clone()) }
+        for i in 0..existing.len() { built.push(existing[i].clone()) }
+        built
     }
     let n: u64 = out.len()
     db.store(key, move Value.List(out), keep, now)

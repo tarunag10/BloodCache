@@ -138,12 +138,14 @@ pub fn execute_and_log(mut w: World, args: [Vec<u8>], conn: u64) -> Reply needs 
     let now: u64 = w.now_ms()
     let name: str = aupper(args, 0u64)
     let is_save: bool = name == "SAVE" || name == "BGREWRITEAOF"
-    let in_multi: bool = w.db.in_multi(conn)
-    let r: Reply = exec_conn(mut w.db, args, now, conn)
-    let tx_cmds: Vec<Vec<Vec<u8>>> = take_last_tx(mut w.db)
-    if tx_cmds.len() > 0u64 {
-        let bytes: Vec<u8> = encode_commands(tx_cmds)
-        aof_append(mut w, bytes, now)
+    let in_multi: bool = w.db.txns.len() > 0u64 && w.db.in_multi(conn)
+    let r: Reply = exec_named(mut w.db, name.clone(), args, now, conn)
+    if name == "EXEC" {
+        let tx_cmds: Vec<Vec<Vec<u8>>> = take_last_tx(mut w.db)
+        if tx_cmds.len() > 0u64 {
+            let bytes: Vec<u8> = encode_commands(tx_cmds)
+            aof_append(mut w, bytes, now)
+        }
     } else if is_save {
         rewrite_aof(mut w, now)
     } else if !in_multi && is_write_command(name) {
@@ -151,14 +153,16 @@ pub fn execute_and_log(mut w: World, args: [Vec<u8>], conn: u64) -> Reply needs 
         let bytes: Vec<u8> = encode_commands(cmds)
         aof_append(mut w, bytes, now)
     }
-    // pub/sub deliveries -> per-connection outbox
-    let dels: Vec<Delivery> = take_deliveries(mut w.db)
-    for i in 0..dels.len() {
-        let c: u64 = dels[i].conn
-        let q: Vec<Vec<u8>> = w.outbox.lookup<u64, Vec<Vec<u8>>>(c) ?? Vec.new<Vec<u8>>()
-        let q2: Vec<Vec<u8>> = q
-        q2.push(dels[i].payload.clone())
-        let _ = w.outbox.put(c, q2)
+    if name == "PUBLISH" {
+        // pub/sub deliveries -> per-connection outbox
+        let dels: Vec<Delivery> = take_deliveries(mut w.db)
+        for i in 0..dels.len() {
+            let c: u64 = dels[i].conn
+            let q: Vec<Vec<u8>> = w.outbox.lookup<u64, Vec<Vec<u8>>>(c) ?? Vec.new<Vec<u8>>()
+            let q2: Vec<Vec<u8>> = q
+            q2.push(dels[i].payload.clone())
+            let _ = w.outbox.put(c, q2)
+        }
     }
     r
 }

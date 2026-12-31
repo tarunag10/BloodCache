@@ -159,16 +159,18 @@ priv fn is_expired(e: Entry, now_ms: u64) -> bool {
 
 /// Looks up `key`, dropping it first if it is past its expiry (lazy expiry).
 pub fn Db.lookup(mut db: Db, key: str, now_ms: u64) -> Option<Entry> {
-    let e: Entry = match db.map.lookup_str<Entry>(key) {
+    let i: u64 = match db.map.index_of_str_opt(key) {
         .Some(x) => x,
         .None => return .None,
     }
+    let tick: u64 = db.tick(now_ms)
+    db.map.with_value_mut(i, { mut slot => slot.last_used_ms = tick })
+    let e: Entry = { let vs: [Entry] = db.map.values_view(); vs[i].clone() }
     if is_expired(e, now_ms) {
         db.expired_keys += 1u64
         db.drop_key(key, e)
         return .None
     }
-    db.touch(key, now_ms)
     .Some(e)
 }
 
@@ -192,15 +194,22 @@ pub fn Db.remove_key(mut db: Db, key: str) -> bool {
 /// Stores `value` at `key`. `expire_at_ms == 0` clears any TTL; pass the old entry's expiry to
 /// preserve it (RENAME, INCR, APPEND, HSET ... all keep TTL).
 pub fn Db.store(mut db: Db, key: str, move value: Value, expire_at_ms: u64, now_ms: u64) {
-    let old: u64 = match db.map.lookup_str<Entry>(key) {
-        .Some(e) => entry_bytes(key, e),
+    let idx: Option<u64> = db.map.index_of_str_opt(key)
+    let new_sz: u64 = key.len() + ENTRY_OVERHEAD + value_bytes(value)
+    let old: u64 = match idx {
+        .Some(i) => {
+            let vs: [Entry] = db.map.values_view()
+            key.len() + ENTRY_OVERHEAD + value_bytes(vs[i].value)
+        }
         .None => 0u64,
     }
     let tick: u64 = db.tick(now_ms)
     let e: Entry = Entry { value: move value, expire_at_ms: expire_at_ms, last_used_ms: tick }
-    let new_sz: u64 = entry_bytes(key, e)
     db.used_bytes = db.used_bytes - old + new_sz
-    let _ = db.map.put(key.clone(), e)
+    match idx {
+        .Some(i) => db.map.with_value_mut(i, { mut slot => slot = e.clone() }),
+        .None => { let _ = db.map.put(key.clone(), e) }
+    }
 }
 
 /// Marks `key` as most recently used (no value change).
@@ -345,13 +354,9 @@ pub fn human_bytes(n: u64) -> str {
 }
 
 pub fn Db.record_command(mut db: Db, name: str) {
-    match db.cmd_counts.lookup_str<u64>(name) {
-        .Some(n) => {
-            let _ = db.cmd_counts.put(name.clone(), n + 1u64)
-        }
-        .None => {
-            let _ = db.cmd_counts.put(name.clone(), 1u64)
-        }
+    match db.cmd_counts.index_of_str_opt(name) {
+        .Some(i) => db.cmd_counts.with_value_mut(i, { mut n => n += 1u64 }),
+        .None => { let _ = db.cmd_counts.put(name.clone(), 1u64) }
     }
 }
 

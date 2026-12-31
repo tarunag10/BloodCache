@@ -1,0 +1,330 @@
+{
+ "host": {
+  "platform": "Linux-6.8.0-163-generic-x86_64-with-glibc2.39",
+  "machine": "x86_64",
+  "cpu": "AMD EPYC Processor (with IBPB)",
+  "cores": 8,
+  "mem_gb": 23.5,
+  "python": "3.14.9",
+  "blood": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
+  "timestamp_utc": "2026-12-31T15:52:37+00:00"
+ },
+ "methodology": {
+  "tcp": "bench/loadgen_resp.py --ops 100000 --pipeline 64 (one persistent TCP connection, batch of 64 commands per round trip, SET/GET/INCR mix); each server restarted per run, 6400-op warm-up first",
+  "blood_server": "./app serve --port 8117 --http-port 8119 (in-memory, AOF off)",
+  "python_server": "bench/baseline.py --serve --port 8120 (dict + ThreadingTCPServer, same command subset)",
+  "inproc": "./app bench 200000 vs bench/baseline.py --inproc 200000 (same 5 phases x 40000 ops: SET, GET, INCR, RPUSH, ZADD)",
+  "runs": 5,
+  "aggregation": "median over runs",
+  "percentiles": "nearest-rank over per-batch latencies; op_* = batch_* / pipeline"
+ },
+ "tcp": {
+  "blood": {
+   "ops": 99968,
+   "ops_per_s": 48196.49973672768,
+   "batch_p50_ns": 882954,
+   "batch_p99_ns": 7541071,
+   "op_p50_ns": 13796,
+   "op_p99_ns": 117829
+  },
+  "python": {
+   "ops": 99968,
+   "ops_per_s": 40754.37323271813,
+   "batch_p50_ns": 1037697,
+   "batch_p99_ns": 9034771,
+   "op_p50_ns": 16214,
+   "op_p99_ns": 141168
+  }
+ },
+ "inproc": {
+  "blood": {
+   "n": 200000,
+   "ops": 200000,
+   "ops_per_s": 468714.17925121664,
+   "total_ns": 426699274,
+   "set_ns": 38849627,
+   "get_ns": 20400465,
+   "incr_ns": 19105570,
+   "rpush_ns": 202956819,
+   "zadd_ns": 150790887
+  },
+  "python": {
+   "n": 200000,
+   "ops": 200000,
+   "ops_per_s": 945845.761707232,
+   "total_ns": 211450966,
+   "set_ns": 37055329,
+   "get_ns": 24298948,
+   "incr_ns": 18455883,
+   "rpush_ns": 42008532,
+   "zadd_ns": 74099579
+  }
+ },
+ "losses": [
+  "in-process: Blood 468,714 ops/s below Python dict 945,846 ops/s (2.02x)",
+  "in-process SET: Blood 38.8 ms > Python 37.1 ms",
+  "in-process INCR: Blood 19.1 ms > Python 18.5 ms",
+  "in-process RPUSH: Blood 203.0 ms > Python 42.0 ms",
+  "in-process ZADD: Blood 150.8 ms > Python 74.1 ms"
+ ],
+ "raw_runs": {
+  "blood_tcp": [
+   {
+    "ops": 99968,
+    "pipeline": 64,
+    "batches": 1562,
+    "total_ns": 3757481544,
+    "ops_per_s": 26605.054164439032,
+    "batch_p50_ns": 1019987,
+    "batch_p99_ns": 28129762,
+    "op_p50_ns": 15937,
+    "op_p99_ns": 439527
+   },
+   {
+    "ops": 99968,
+    "pipeline": 64,
+    "batches": 1562,
+    "total_ns": 1997750086,
+    "ops_per_s": 50040.29317809275,
+    "batch_p50_ns": 880234,
+    "batch_p99_ns": 5886977,
+    "op_p50_ns": 13753,
+    "op_p99_ns": 91984
+   },
+   {
+    "ops": 99968,
+    "pipeline": 64,
+    "batches": 1562,
+    "total_ns": 2074175522,
+    "ops_per_s": 48196.49973672768,
+    "batch_p50_ns": 882954,
+    "batch_p99_ns": 7541071,
+    "op_p50_ns": 13796,
+    "op_p99_ns": 117829
+   },
+   {
+    "ops": 99968,
+    "pipeline": 64,
+    "batches": 1562,
+    "total_ns": 1634894404,
+    "ops_per_s": 61146.45677140626,
+    "batch_p50_ns": 642407,
+    "batch_p99_ns": 5453515,
+    "op_p50_ns": 10037,
+    "op_p99_ns": 85211
+   },
+   {
+    "ops": 99968,
+    "pipeline": 64,
+    "batches": 1562,
+    "total_ns": 2167475450,
+    "ops_per_s": 46121.86034217827,
+    "batch_p50_ns": 890654,
+    "batch_p99_ns": 8338843,
+    "op_p50_ns": 13916,
+    "op_p99_ns": 130294
+   }
+  ],
+  "python_tcp": [
+   {
+    "ops": 99968,
+    "pipeline": 64,
+    "batches": 1562,
+    "total_ns": 2807744374,
+    "ops_per_s": 35604.380842399296,
+    "batch_p50_ns": 1164051,
+    "batch_p99_ns": 9034771,
+    "op_p50_ns": 18188,
+    "op_p99_ns": 141168
+   },
+   {
+    "ops": 99968,
+    "pipeline": 64,
+    "batches": 1562,
+    "total_ns": 2503225658,
+    "ops_per_s": 39935.67247144284,
+    "batch_p50_ns": 1105630,
+    "batch_p99_ns": 9177046,
+    "op_p50_ns": 17275,
+    "op_p99_ns": 143391
+   },
+   {
+    "ops": 99968,
+    "pipeline": 64,
+    "batches": 1562,
+    "total_ns": 2452939208,
+    "ops_per_s": 40754.37323271813,
+    "batch_p50_ns": 1037697,
+    "batch_p99_ns": 10265714,
+    "op_p50_ns": 16214,
+    "op_p99_ns": 160401
+   },
+   {
+    "ops": 99968,
+    "pipeline": 64,
+    "batches": 1562,
+    "total_ns": 1815469734,
+    "ops_per_s": 55064.536812597726,
+    "batch_p50_ns": 800041,
+    "batch_p99_ns": 6235627,
+    "op_p50_ns": 12500,
+    "op_p99_ns": 97431
+   },
+   {
+    "ops": 99968,
+    "pipeline": 64,
+    "batches": 1562,
+    "total_ns": 2105741231,
+    "ops_per_s": 47474.019375365504,
+    "batch_p50_ns": 888524,
+    "batch_p99_ns": 8246320,
+    "op_p50_ns": 13883,
+    "op_p99_ns": 128848
+   }
+  ],
+  "blood_inproc": [
+   {
+    "mode": "inprocess",
+    "n": 200000,
+    "ops": 200000,
+    "hits": 40000,
+    "total_ns": 426699274,
+    "ops_per_s": 468714.17925121664,
+    "set_ns": 34990875,
+    "get_ns": 18855123,
+    "incr_ns": 19105570,
+    "rpush_ns": 202956819,
+    "zadd_ns": 150790887,
+    "keys": 42001
+   },
+   {
+    "mode": "inprocess",
+    "n": 200000,
+    "ops": 200000,
+    "hits": 40000,
+    "total_ns": 501632606,
+    "ops_per_s": 398698.165964116,
+    "set_ns": 38849627,
+    "get_ns": 21972237,
+    "incr_ns": 20792735,
+    "rpush_ns": 262975443,
+    "zadd_ns": 157042564,
+    "keys": 42001
+   },
+   {
+    "mode": "inprocess",
+    "n": 200000,
+    "ops": 200000,
+    "hits": 40000,
+    "total_ns": 557342962,
+    "ops_per_s": 358845.47511340067,
+    "set_ns": 39226367,
+    "get_ns": 20993931,
+    "incr_ns": 18337980,
+    "rpush_ns": 260573547,
+    "zadd_ns": 218211137,
+    "keys": 42001
+   },
+   {
+    "mode": "inprocess",
+    "n": 200000,
+    "ops": 200000,
+    "hits": 40000,
+    "total_ns": 387833577,
+    "ops_per_s": 515685.107893585,
+    "set_ns": 33665989,
+    "get_ns": 18952986,
+    "incr_ns": 19697536,
+    "rpush_ns": 184279312,
+    "zadd_ns": 131237754,
+    "keys": 42001
+   },
+   {
+    "mode": "inprocess",
+    "n": 200000,
+    "ops": 200000,
+    "hits": 40000,
+    "total_ns": 366579189,
+    "ops_per_s": 545584.7085743867,
+    "set_ns": 41617711,
+    "get_ns": 20400465,
+    "incr_ns": 17032075,
+    "rpush_ns": 142227198,
+    "zadd_ns": 145301740,
+    "keys": 42001
+   }
+  ],
+  "python_inproc": [
+   {
+    "mode": "inprocess",
+    "n": 200000,
+    "ops": 200000,
+    "hits": 40000,
+    "total_ns": 229075097,
+    "ops_per_s": 873076.1336314091,
+    "set_ns": 49678457,
+    "get_ns": 38306642,
+    "incr_ns": 21236438,
+    "rpush_ns": 45942736,
+    "zadd_ns": 73910824,
+    "keys": 42001
+   },
+   {
+    "mode": "inprocess",
+    "n": 200000,
+    "ops": 200000,
+    "hits": 40000,
+    "total_ns": 211450966,
+    "ops_per_s": 945845.761707232,
+    "set_ns": 40716727,
+    "get_ns": 20981850,
+    "incr_ns": 16763028,
+    "rpush_ns": 36031412,
+    "zadd_ns": 96957949,
+    "keys": 42001
+   },
+   {
+    "mode": "inprocess",
+    "n": 200000,
+    "ops": 200000,
+    "hits": 40000,
+    "total_ns": 195911762,
+    "ops_per_s": 1020867.7516769003,
+    "set_ns": 37055329,
+    "get_ns": 24292439,
+    "incr_ns": 18455883,
+    "rpush_ns": 42008532,
+    "zadd_ns": 74099579,
+    "keys": 42001
+   },
+   {
+    "mode": "inprocess",
+    "n": 200000,
+    "ops": 200000,
+    "hits": 40000,
+    "total_ns": 219659236,
+    "ops_per_s": 910501.209245761,
+    "set_ns": 33770812,
+    "get_ns": 25366487,
+    "incr_ns": 17062306,
+    "rpush_ns": 45260549,
+    "zadd_ns": 98199082,
+    "keys": 42001
+   },
+   {
+    "mode": "inprocess",
+    "n": 200000,
+    "ops": 200000,
+    "hits": 40000,
+    "total_ns": 188539555,
+    "ops_per_s": 1060785.3614590317,
+    "set_ns": 36656869,
+    "get_ns": 24298948,
+    "incr_ns": 22042919,
+    "rpush_ns": 40622445,
+    "zadd_ns": 64918374,
+    "keys": 42001
+   }
+  ]
+ }
+}

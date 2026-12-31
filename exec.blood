@@ -169,10 +169,15 @@ pub fn exec(mut db: Db, args: [Vec<u8>], now_ms: u64) -> Reply {
 pub fn exec_conn(mut db: Db, args: [Vec<u8>], now_ms: u64, conn_id: u64) -> Reply {
     if args.len() == 0u64 { return Reply.Err("ERR empty command") }
     let name: str = aupper(args, 0u64)
+    exec_named(mut db, name, args, now_ms, conn_id)
+}
+
+/// `exec_conn` with the upper-cased command name already computed by the caller.
+pub fn exec_named(mut db: Db, name: str, args: [Vec<u8>], now_ms: u64, conn_id: u64) -> Reply {
     if db.start_ms == 0u64 { db.start_ms = now_ms }
     db.commands_processed += 1u64
     db.record_command(name)
-    if db.in_multi(conn_id) && name != "EXEC" && name != "DISCARD" && name != "MULTI" && name != "QUIT" {
+    if db.txns.len() > 0u64 && db.in_multi(conn_id) && name != "EXEC" && name != "DISCARD" && name != "MULTI" && name != "QUIT" {
         if validate(name, args.len()) is .Some(e) {
             match db.txns.lookup<u64, Tx>(conn_id) {
                 .Some(t) => {
@@ -194,12 +199,17 @@ pub fn exec_conn(mut db: Db, args: [Vec<u8>], now_ms: u64, conn_id: u64) -> Repl
         }
         return Reply.Simple("QUEUED")
     }
-    run_command(mut db, args, now_ms, conn_id)
+    run_command_named(mut db, name, args, now_ms, conn_id)
 }
 
-/// Dispatches one already-validated command (used by `exec_conn` and by EXEC for queued items).
+/// Dispatches one command (used by EXEC for queued items).
 pub fn run_command(mut db: Db, args: [Vec<u8>], now_ms: u64, conn_id: u64) -> Reply {
     let name: str = aupper(args, 0u64)
+    run_command_named(mut db, name, args, now_ms, conn_id)
+}
+
+/// Dispatches one already-named command after arity validation; applies LRU eviction on writes.
+pub fn run_command_named(mut db: Db, name: str, args: [Vec<u8>], now_ms: u64, conn_id: u64) -> Reply {
     if validate(name, args.len()) is .Some(e) { return e }
     let reply: Reply = dispatch(mut db, name, args, now_ms, conn_id)
     if is_write_command(name) {
