@@ -180,7 +180,7 @@ Deep design notes: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (value model, 
 
 ## Benchmark (measured on this host)
 
-Host: AMD EPYC Processor (with IBPB), 8 cores, 23.5 GB RAM, Linux 6.8.0-163-generic x86_64, Python 3.14.9, blood 0.0.28 (#de7e0ab5). Run at 2026-12-31T15:52:37Z with `~/.hermes/cache/scratch/bench-venv/bin/python bench/bench.py --runs 5`; medians of 5 runs (each run restarts both servers and warms up). Raw runs, per-run values and host line are in `bench/results.json`.
+Host: AMD EPYC Processor (with IBPB), 8 cores, 23.5 GB RAM, Linux 6.8.0-163-generic x86_64, Python 3.14.9, blood 0.0.28 (#de7e0ab5). Run at 2026-12-31T15:52:37Z with `python3 bench/bench.py --runs 5`; medians of 5 runs (each run restarts both servers and warms up). Raw runs, per-run values and host line are in `bench/results.json`.
 
 Methodology: one persistent TCP connection, 100,000 ops in batches of 64 pipelined commands per round trip (cycle: `SET b:{k} v:{batch}`, `GET b:{k}`, `INCR b:counter`), identical Python client (`bench/loadgen_resp.py`) for both servers. Blood runs `./app serve --port 8117 --http-port 8119` (in-memory, AOF off); the baseline is `bench/baseline.py --serve --port 8120` (Python dict + `ThreadingTCPServer`, same command subset). In-process: `./app bench 200000` vs `bench/baseline.py --inproc 200000` over the same five phases (`SET`, `GET`, `INCR`, `RPUSH l:{i%1000}`, `ZADD z:{i%1000}`), 40,000 ops each. Latency percentiles are nearest-rank over per-batch times; `op_* = batch_* / 64`.
 

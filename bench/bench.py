@@ -14,7 +14,7 @@ Runs (default 3) are interleaved Blood/Python so host noise hits both; the media
 is reported. Writes bench/results.json and prints a markdown table.
 
 Usage (from repo root, after `blood build -o app`):
-    ~/.hermes/cache/scratch/bench-venv/bin/python bench/bench.py [--runs 3] [--ops 100000]
+    python3 bench/bench.py [--runs 3] [--ops 100000]
 """
 from __future__ import annotations
 
