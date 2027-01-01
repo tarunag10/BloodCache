@@ -4,3 +4,4 @@ app
 bench/__pycache__/
 bench/aof/
 data/
+.vercel/
